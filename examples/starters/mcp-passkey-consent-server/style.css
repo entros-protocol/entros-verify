@@ -1,0 +1,43 @@
+:root {
+  color-scheme: light dark;
+  --field: #fafaf8;
+  --surface: #f0f0ee;
+  --ink: #0a0a0f;
+  --muted: #565661;
+  --accent: #006a72;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --field: #0a0a0f;
+    --surface: #121218;
+    --ink: #fafaf8;
+    --muted: #abaaba;
+    --accent: #61d9e3;
+  }
+}
+
+body {
+  margin: 0;
+  font: 1rem/1.55 system-ui, sans-serif;
+  background: var(--field);
+  color: var(--ink);
+}
+
+main { width: min(42rem, calc(100% - 3rem)); margin: 0 auto; padding: 2.5rem 0 4rem; }
+.wordmark { color: inherit; font: 500 1.25rem ui-monospace, monospace; }
+h1, h2 { font-weight: 500; text-wrap: balance; line-height: 1.12; letter-spacing: -0.02em; }
+h1 { margin: 3rem 0 1rem; font-size: clamp(2.4rem, 7vw, 4rem); }
+h2 { margin: 0 0 1.5rem; font-size: 1.5rem; }
+p { color: var(--muted); }
+section { margin-top: 2rem; background: var(--surface); padding: clamp(1.25rem, 5vw, 2rem); }
+dl { margin: 1.5rem 0; }
+dl div { display: flex; flex-wrap: wrap; gap: .25rem 1rem; margin-block: .5rem; }
+dt { color: var(--muted); min-width: 7rem; }
+dd { margin: 0; }
+button { min-height: 2.75rem; border: 0; padding: .5rem 1.25rem; font: 500 1rem system-ui; color: var(--field); background: var(--ink); cursor: pointer; }
+button:disabled { opacity: .7; cursor: default; }
+summary { min-height: 2.75rem; cursor: pointer; }
+code { display: block; overflow-wrap: anywhere; font-size: .875rem; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+@media (forced-colors: active) { button { border: 1px solid ButtonText; } }
