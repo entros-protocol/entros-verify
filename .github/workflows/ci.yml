@@ -170,9 +170,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          for example in examples/*/; do
-            (cd "$example" && npm audit --omit=dev --audit-level=critical)
-          done
+          while IFS= read -r -d '' manifest; do
+            (cd "${manifest%/*}" && npm audit --omit=dev --audit-level=critical)
+          done < <(git ls-files -z -- ':(glob)examples/**/package.json')
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -186,4 +186,11 @@ jobs:
           python -m venv /tmp/entros-py-audit
           /tmp/entros-py-audit/bin/python -m pip install --upgrade pip
           /tmp/entros-py-audit/bin/python -m pip install ./python ./python/plugins/livekit-plugins-entros ./python/plugins/pipecat-entros pip-audit
-          /tmp/entros-py-audit/bin/pip-audit --strict --desc on
+          # The installed versions capture the third-party dependency graph.
+          /tmp/entros-py-audit/bin/python -m pip freeze --all \
+            --exclude entros-verify \
+            --exclude livekit-plugins-entros \
+            --exclude pipecat-entros \
+            > /tmp/entros-py-audit/requirements.txt
+          /tmp/entros-py-audit/bin/pip-audit --strict --desc on --no-deps --disable-pip \
+            --requirement /tmp/entros-py-audit/requirements.txt
