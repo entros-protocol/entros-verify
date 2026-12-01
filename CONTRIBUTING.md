@@ -1,76 +1,43 @@
-# Contributing
+# Contributing to entros-verify
 
-Thank you for looking at Entros.
+This repository contains the Entros TypeScript and Python SDKs.
+Use [SECURITY.md](SECURITY.md) for reports about a possible vulnerability.
 
-**Do not report security problems here.** Read [SECURITY.md](SECURITY.md) first.
+## Proposing a change
 
-## Before you start
+Discuss new public interfaces before editing.
+Target `develop` when you open a pull request.
+Describe the affected interface and include the verification results.
 
-Open an issue to describe what you want to change and wait for a reply. This applies to
-anything beyond a typo or a broken link. Entros is a protocol with on-chain state, so a
-change that looks small can alter the behaviour of a deployed program.
+## TypeScript checks
 
-## Pull requests
-
-Open your pull request against `develop`. `main` is the release branch.
-
-Keep one logical change per pull request. A smaller pull request gets reviewed sooner
-and is easier to reason about against on-chain state.
-
-Say what changed and how to test it. Commit style and branch naming are yours to
-choose.
-
-## Before you open a pull request
-
-Run the checks for the language you touched.
-
-**Rust**
+Use the Node.js version in [`.nvmrc`](.nvmrc). Run these checks from the repository root.
 
 ```bash
-cargo fmt --check
-cargo clippy --all-targets --all-features -- -D warnings
-cargo test
-```
-
-**TypeScript**
-
-```bash
+npm ci
 npm run typecheck
 npm test
+npm run check-licenses -- --clean-room
 npm run build
 npm run verify-publish-contents
 ```
 
-**Anchor programs**
+## Python checks
+
+Use Python 3.11 or newer. Run the package checks from the Python directory.
 
 ```bash
-anchor build
-anchor test
+cd python
+python -m pip install ".[dev]" ./plugins/livekit-plugins-entros ./plugins/pipecat-entros
+pytest -v
+mypy --strict src
+mypy --strict plugins/livekit-plugins-entros/src plugins/pipecat-entros/src scripts
+ruff check src plugins scripts tests
 ```
 
-A pull request that fails any of these will not be merged.
-
-## Standards we hold
-
-- No `unwrap()` in production Rust paths. Handle the error.
-- No `any` and no `@ts-ignore` in TypeScript. Strict mode stays on.
-- Every Anchor instruction validates every account it receives.
-- Program state lives in Program Derived Addresses, never raw keypair accounts.
-- Never commit a keypair, a `.env` file, a build artifact or `node_modules/`.
-
-## Privacy rules that bind every change
-
-Entros proves personhood without collecting biometrics. Two rules protect that and they
-are not negotiable.
-
-**Raw motion and touch recordings never leave the device.** Neither does the derived
-behavioural fingerprint. If a change transmits, logs or stores a raw sensor stream, it
-will be rejected.
-
-**Captured audio is never persisted.** It is sent for transcription and discarded.
-
-If you are unsure whether a change crosses either line, ask in the issue before writing
-the code.
+See the [CI workflow](.github/workflows/ci.yml) for the clean-room Python license check.
+Keep captured evidence within the documented interface and use fixtures in tests.
+Preserve existing public exports or document the migration.
 
 ## Licence
 

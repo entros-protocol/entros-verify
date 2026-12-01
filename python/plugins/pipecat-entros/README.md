@@ -6,8 +6,10 @@ First-party Pipecat `FrameProcessor` plugin for the Entros Live Human-Presence a
 
 - `EntrosVoiceFirewallProcessor`: taps raw `InputAudioRawFrame` frames into a bounded non-blocking background worker without modifying or retaining audio bytes, emits metadata-only `EntrosVoiceVerdictFrame` frames when signed verdicts verify, and gates privileged `FunctionCallInProgressFrame` calls behind single-use `AgentPermit` v2 tokens bound to the active `session_id`.
 
-## Installation
+## Install from source
+
+Build from the `develop` checkout. Run this command from the repository root.
 
 ```bash
-pip install pipecat-entros
+python -m pip install ./python ./python/plugins/pipecat-entros
 ```

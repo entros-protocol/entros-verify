@@ -2,34 +2,36 @@
 
 Pure-MIT Python SDK for verifying Entros `VoiceLivenessVerdict` JWS tokens, `Entros-Agent-Permit-v2` single-use action permits, `Policy v2` contracts, zero-CBOR WebAuthn P-256 assertions, RFC 9449 DPoP proofs, and IETF SCITT (`RFC 9943`) `COSE_Sign1` receipts.
 
-## Scope notice
+## Scope
 
-- A `VoiceLivenessVerdict` evidences acoustic liveness for a scored audio window under a pinned `model_version` and `operating_profile` (`webrtc_16k`, `telephony_8k`, or `wideband_clean`) with `retention: "memory_only"`. It does not perform speaker identification or establish caller legal identity without a separate authenticated session (`sub`) or hardware Passkey assertion.
-- Standard WebAuthn `navigator.credentials.get()` verification proves hardware-backed User Presence (`UP=1`) and User Verification (`UV=1`) over a domain-separated `permit_challenge` bound to `jti` and `request_digest`.
-- Voice audio must be sent raw before any neural denoising (`DeepFilterNet`, `RNNoise`, `Krisp`) or STT processing.
+A `VoiceLivenessVerdict` describes a scored audio window under a named model version and codec profile.
+The application supplies caller identity through its authenticated session.
+The passkey verifier checks user verification and the challenge bound to the exact requested action.
+Hardware provenance requires a separate attestation policy.
 
-## Installation
+## Install from source
 
-```bash
-pip install entros-verify
-```
-
-Optional extras for agent frameworks:
+This SDK and its adapters are in development on `develop`. Use Python 3.11 or newer.
+Run this command from the repository root.
 
 ```bash
-pip install "entros-verify[mcp]"
-pip install "entros-verify[langgraph]"
+python -m pip install ./python
 ```
 
-First-party voice framework plugins ship as dedicated packages under `python/plugins/`:
+To add MCP and LangGraph adapters, install the optional dependencies from the same checkout.
 
 ```bash
-pip install livekit-plugins-entros
-pip install pipecat-entros
+python -m pip install "./python[mcp,langgraph]"
 ```
 
-- `livekit-plugins-entros`: raw 16 kHz WebRTC track subscriber and `@entros_voice_gate` tool decorator.
-- `pipecat-entros`: `EntrosVoiceFirewallProcessor` parallel raw-audio tap and `FunctionCallInProgressFrame` gate.
+Install the voice adapters from their source directories.
+
+```bash
+python -m pip install ./python ./python/plugins/livekit-plugins-entros ./python/plugins/pipecat-entros
+```
+
+- `livekit-plugins-entros` contains a LiveKit raw audio subscriber and tool approval decorator.
+- `pipecat-entros` contains an audio tap and function-call approval processor.
 
 ## Quick verification example
 

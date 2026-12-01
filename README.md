@@ -2,13 +2,25 @@
 
 [![npm version](https://img.shields.io/npm/v/@entros/verify.svg)](https://www.npmjs.com/package/@entros/verify)
 
-Pure-MIT TypeScript (`@entros/verify@1.0.0`) and Python (`entros-verify@1.0.0`) SDKs for the Entros Live Human-Presence and Consent Firewall across Voice-AI and autonomous MCP agents.
+Entros is building a voice and consent firewall for AI agents.
+This repository contains MIT-licensed TypeScript and Python SDK source for verifying voice evidence and approving sensitive actions.
+
+## Release status
+
+| Version | Availability | Intended use |
+| --- | --- | --- |
+| `@entros/verify@0.7.0` | [Published on npm](https://www.npmjs.com/package/@entros/verify/v/0.7.0) | Maintained Solana devnet popup and v1 interfaces |
+| `@entros/verify@1.0.0` | Source on `develop` | Local developer preview for voice evidence and action approvals |
+| `entros-verify` and Python voice adapters | Source on `develop` | Local development from the [Python source](python/README.md) |
+
+Use the package registry for published versions. The [GitHub Releases](https://github.com/entros-protocol/entros-verify/releases) page contains earlier release records.
+The v2 examples require a source build and a compatible development runtime.
 
 Source: [github.com/entros-protocol/entros-verify](https://github.com/entros-protocol/entros-verify) | Docs and product: [entros.io](https://entros.io)
 
 ## What this package does
 
-`@entros/verify` binds real-time zero-retention voice liveness and hardware Passkey (`WebAuthn UV`) step-up approvals to single-use, `RFC 8785` canonical action permits (`Entros-Agent-Permit-v2`), with `IETF SCITT` (`RFC 9943`) transparency receipts and native MCP / Voice-AI adapters.
+The v2 SDK verifies exact-action permits backed by signed voice evidence or user-verified passkey approval. It supports signed decision receipts and adapters for MCP and voice agents.
 
 - **Headless 2-dependency pure-MIT core:** `@noble/curves` and `@noble/hashes`. Zero GPL, AGPL, LGPL, or MPL runtime dependencies (`npm run check-licenses -- --clean-room`).
 - **React is optional:** `react` and `react-dom` are optional peers isolated strictly under `@entros/verify/react`. Node.js, Bun, Deno, Cloudflare Workers, and Vercel Edge runtimes import `.`, `./voice`, `./permit`, `./mcp`, `./browser-signals`, `./solana`, `./policy`, and `./agent-permit` without React.
@@ -16,27 +28,29 @@ Source: [github.com/entros-protocol/entros-verify](https://github.com/entros-pro
 
 ## Scope and assurance boundary
 
-- **Voice liveness vs caller identity:** A signed `VoiceLivenessVerdict` (`entros-voice-liveness+jwt`) evidences acoustic liveness for a scored audio window under a pinned `model_version` and `operating_profile` (`webrtc_16k`, `telephony_8k`, or `wideband_clean`) with mandatory `retention: "memory_only"`. It does not identify a caller's legal identity or store a voiceprint database. Caller identity comes from your authenticated session (`sub`) or a hardware Passkey assertion (`WebAuthn UV`).
-- **Empirical detection scope:** Detection performance depends on the pinned server `model_version` and codec operating profile. Entros makes no general deepfake immunity or unspoofable guarantee. Uncertain audio (`suspicious` or `insufficient_signal`) routes to hardware Passkey step-up rather than silent fallback.
-- **WebAuthn boundary:** Standard `navigator.credentials.get()` verifies hardware-backed user verification (`UP=1`, `UV=1`) over the `permit_challenge` at `expectedOrigin`. It does not guarantee hardware-screen display of tool JSON without W3C Secure Payment Confirmation or a native trusted signing UI.
+- **Voice evidence:** A signed `VoiceLivenessVerdict` describes a scored audio window under a named model version and codec profile. The application supplies caller identity through its existing authenticated session.
+- **Detection scope:** Detection performance depends on the deployed model and codec. A policy can request passkey approval when audio is suspicious or insufficient.
+- **Passkey approval:** The verifier checks the signed presence and user verification flags, expected origin, and challenge bound to the exact action. Hardware provenance requires a separate attestation policy.
 - **Passive browser telemetry:** `@entros/verify/browser-signals` produces additive telemetry tagged `assurance_tier: "passive_browser_risk"` and `standalone_consent: false`. It never satisfies voice or cryptographic Passkey policies.
 
-## Install
+## Build the developer preview from source
 
-### TypeScript / JavaScript
-
-```bash
-npm install @entros/verify
-```
-
-### Python (`>= 3.11`)
+Use the Node.js version in [`.nvmrc`](.nvmrc). Run these commands in the repository root on `develop`.
 
 ```bash
-pip install entros-verify
-# Optional first-party Voice-AI and agent framework adapters:
-pip install "entros-verify[mcp,langgraph]"
-pip install livekit-plugins-entros pipecat-entros
+npm ci
+npm run build
 ```
+
+Use the [local examples](examples/starters/README.md) for a passkey approval and signed receipt.
+For Python installation from this checkout, follow the [Python source guide](python/README.md).
+
+## Migrate a devnet integration to 1.0
+
+- Keep `@entros/verify@0.7.0` for current popup deployments.
+- When `1.0.0` is published, import `EntrosVerify` from `@entros/verify/react`. The package root provides the headless SDK.
+- Keep existing devnet reads and wallet permits on `./solana`, `./policy`, and `./agent-permit`.
+- Test the popup and its policy result before changing the version pin.
 
 ## Subpath exports (`@entros/verify`)
 
@@ -63,7 +77,7 @@ import {
 } from "@entros/verify";
 
 const jwks = createJwksCache({
-  jwksUrl: "https://api.entros.io/.well-known/jwks.json",
+  jwksUrl: "https://firewall.example/.well-known/jwks.json",
   ttlSeconds: 300,
   negativeCacheSeconds: 10,
 });
@@ -157,11 +171,11 @@ const verdict = await guard.guardToolCall({
 });
 ```
 
-Raw un-denoised audio should always be streamed to `/v1/voice/stream` before any neural denoiser or STT stage. When a session verdict returns `suspicious` or `insufficient_signal`, the guard returns `status: "step_up_required"` for hardware Passkey fallback.
+Raw un-denoised audio should always be streamed to `/v1/voice/stream` before any neural denoiser or STT stage. When a session verdict returns `suspicious` or `insufficient_signal`, the guard returns `status: "step_up_required"` to request passkey approval.
 
-## Hardware Passkey Verification (`@entros/verify/permit` and `@entros/verify/react`)
+## Verify passkey approvals (`@entros/verify/permit` and `@entros/verify/react`)
 
-Hardware FIDO2 authenticators emit ASN.1 DER ECDSA P-256 signatures with arbitrary `s` in `[1, n - 1]`, including high-S signatures (`s > n / 2`). `verifyWebAuthnAssertionV2` verifies DER signatures with `{ format: "der", lowS: false, prehash: true }` without any CBOR dependency and requires `UP=1` and `UV=1`.
+`verifyWebAuthnAssertionV2` verifies DER-encoded ECDSA P-256 signatures and requires the signed presence and user verification flags. It accepts both low-S and high-S WebAuthn signatures.
 
 In React apps, render `<EntrosPasskeyApprove>` from `@entros/verify/react`:
 
@@ -171,7 +185,7 @@ import { EntrosPasskeyApprove } from "@entros/verify/react";
 <EntrosPasskeyApprove
   jti={challenge.metadata.jti}
   requestDigest={challenge.metadata.request_digest}
-  rpId="approve.entros.io"
+  rpId="approve.example"
   onApproved={(assertion) => submitAssertion(assertion)}
 />;
 ```
