@@ -26,7 +26,12 @@ import {
   type VerifyPermitOnlineResponseV2,
 } from "./permit/client";
 import { createJwksCache, JwksCache } from "./permit/jwks";
-import { evaluatePolicyV2, verifyAgentPermitV2 } from "./permit/policy";
+import {
+  evaluatePolicyV2,
+  inspectAgentPermitV2,
+  verifyAgentPermitV2,
+  type InspectAgentPermitV2Input,
+} from "./permit/policy";
 import { verifyScittReceipt } from "./permit/scitt";
 import type {
   JwksSource,
@@ -91,7 +96,7 @@ export class EntrosClient {
   readonly voice: VoiceLivenessClient;
   readonly permits: PermitApiClient;
   readonly jwks: JwksSource;
-  readonly nonceStore: PermitNonceStoreV2;
+  readonly nonceStore: PermitNonceStoreV2 | undefined;
   readonly #revokedKids?: ReadonlySet<string> | readonly string[];
   readonly #nowSeconds?: () => number;
 
@@ -125,7 +130,7 @@ export class EntrosClient {
         nowSeconds: config.nowSeconds,
         timeoutMs: config.timeoutMs,
       });
-    this.nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+    this.nonceStore = config.nonceStore;
     this.#revokedKids = config.revokedKids;
     this.#nowSeconds = config.nowSeconds;
   }
@@ -224,6 +229,17 @@ export class EntrosClient {
     });
   }
 
+  inspectAgentPermitV2(
+    input: Omit<InspectAgentPermitV2Input, "jwks"> & { jwks?: JwksSource },
+  ): Promise<VerifyAgentPermitV2Result> {
+    return inspectAgentPermitV2({
+      ...input,
+      jwks: input.jwks ?? this.jwks,
+      revokedKids: input.revokedKids ?? this.#revokedKids,
+      nowSeconds: input.nowSeconds ?? this.#nowSeconds,
+    });
+  }
+
   verifyScittReceipt(receipt: string | Uint8Array) {
     return verifyScittReceipt({
       receipt,
@@ -240,6 +256,7 @@ export function createEntrosClient(config?: EntrosClientConfig): EntrosClient {
 // Core v2 verification, JCS, JWKS, WebAuthn, DPoP, SCITT, and Policy v2 exports
 export {
   evaluatePolicyV2,
+  inspectAgentPermitV2,
   verifyAgentPermitV2,
   verifyScittReceipt,
   verifyVoiceLivenessVerdict,
@@ -263,6 +280,7 @@ export {
 export {
   computeWebAuthnAssertionDigestV2,
   deriveWebAuthnChallengeV2,
+  deriveWebAuthnChallengeV2Bound,
   verifyWebAuthnAssertionV2,
 } from "./permit/webauthn";
 export {
@@ -279,6 +297,7 @@ export {
   PERMIT_V2_LIMITS,
   VOICE_VERDICT_TYP,
   WEBAUTHN_ASSERTION_V2_DOMAIN,
+  WEBAUTHN_CHALLENGE_V2_1_DOMAIN,
   WEBAUTHN_CHALLENGE_V2_DOMAIN,
 } from "./permit/types";
 
@@ -325,10 +344,16 @@ export type {
   VoiceSignalQuality,
   VoiceVerdictDecision,
   WebAuthnAssertionInput,
+  WebAuthnChallengeContextV2_1,
+  WebAuthnChallengeVersion,
   WebAuthnVerifyOptions,
   WebAuthnVerifyResult,
 } from "./permit/types";
-export type { EvaluatePolicyV2Input, EvaluatePolicyV2Result } from "./permit/policy";
+export type {
+  EvaluatePolicyV2Input,
+  EvaluatePolicyV2Result,
+  InspectAgentPermitV2Input,
+} from "./permit/policy";
 export type {
   VerifyVoiceLivenessVerdictInput,
   VerifyVoiceLivenessVerdictReason,

@@ -40,6 +40,7 @@ import type {
 } from "../src/permit/types";
 import {
   deriveWebAuthnChallengeV2,
+  deriveWebAuthnChallengeV2Bound,
   verifyWebAuthnAssertionV2,
 } from "../src/permit/webauthn";
 import {
@@ -348,6 +349,117 @@ describe("Shared parity vectors: WebAuthn P-256 (webauthn-p256-vectors.json)", (
   }
 });
 
+describe("Shared parity vectors: Context-bound WebAuthn v2.1 (webauthn-p256-v2.1-vectors.json)", () => {
+  const vectors = loadVectorFile<{
+    challenge_derivation: {
+      jti: string;
+      request_digest: string;
+      aud: string;
+      policy_id: string;
+      rp_id: string;
+      exp: number;
+      expected_challenge_hex: string;
+      expected_challenge_b64url: string;
+    };
+    public_key: {
+      uncompressed_hex: string;
+      uncompressed_b64url: string;
+      jwk: EcP256Jwk;
+    };
+    expected_rp_id: string;
+    expected_origin: string;
+    valid: Array<{
+      id: string;
+      stored_sign_count: number;
+      expected_assertion_digest: string;
+      assertion: WebAuthnAssertionInput;
+      is_high_s: boolean;
+    }>;
+    invalid_context: Array<{
+      id: string;
+      aud: string;
+      policy_id: string;
+      rp_id: string;
+      exp: number;
+      expected_reason: string;
+      assertion: WebAuthnAssertionInput;
+    }>;
+  }>("webauthn-p256-v2.1-vectors.json");
+
+  it("derives exact v2.1 context-bound challenge hex and base64url", () => {
+    const derived = deriveWebAuthnChallengeV2Bound({
+      jti: vectors.challenge_derivation.jti,
+      requestDigest: vectors.challenge_derivation.request_digest,
+      aud: vectors.challenge_derivation.aud,
+      policyId: vectors.challenge_derivation.policy_id,
+      rpId: vectors.challenge_derivation.rp_id,
+      exp: vectors.challenge_derivation.exp,
+    });
+    expect(derived.challengeHex).toBe(
+      vectors.challenge_derivation.expected_challenge_hex,
+    );
+    expect(derived.challengeBase64Url).toBe(
+      vectors.challenge_derivation.expected_challenge_b64url,
+    );
+  });
+
+  for (const vec of vectors.valid) {
+    it(`accepts ${vec.id} (highS=${vec.is_high_s})`, () => {
+      const res = verifyWebAuthnAssertionV2({
+        assertion: vec.assertion,
+        publicKey: vectors.public_key.jwk,
+        expectedRpId: vectors.expected_rp_id,
+        expectedOrigin: vectors.expected_origin,
+        expectedChallenge: vectors.challenge_derivation.expected_challenge_b64url,
+        storedSignCount: vec.stored_sign_count,
+      });
+      expect(res.ok).toBe(true);
+      if (res.ok) {
+        expect(res.assertionDigest).toBe(vec.expected_assertion_digest);
+      }
+    });
+  }
+
+  for (const bad of vectors.invalid_context) {
+    it(`rejects ${bad.id} with ${bad.expected_reason}`, () => {
+      const mutated = deriveWebAuthnChallengeV2Bound({
+        jti: vectors.challenge_derivation.jti,
+        requestDigest: vectors.challenge_derivation.request_digest,
+        aud: bad.aud,
+        policyId: bad.policy_id,
+        rpId: bad.rp_id,
+        exp: bad.exp,
+      });
+      const res = verifyWebAuthnAssertionV2({
+        assertion: bad.assertion,
+        publicKey: vectors.public_key.jwk,
+        expectedRpId: bad.rp_id,
+        expectedOrigin: vectors.expected_origin,
+        expectedChallenge: mutated.challengeBase64Url,
+      });
+      expect(res.ok).toBe(false);
+      if (!res.ok) {
+        expect(res.reason).toBe(bad.expected_reason);
+      }
+    });
+  }
+
+  it("rejects malformed v2.1 context inputs", () => {
+    const base = {
+      jti: vectors.challenge_derivation.jti,
+      requestDigest: vectors.challenge_derivation.request_digest,
+      aud: vectors.challenge_derivation.aud,
+      policyId: vectors.challenge_derivation.policy_id,
+      rpId: vectors.challenge_derivation.rp_id,
+      exp: vectors.challenge_derivation.exp,
+    };
+    expect(() => deriveWebAuthnChallengeV2Bound({ ...base, aud: "http://evil.example/mcp" })).toThrow();
+    expect(() => deriveWebAuthnChallengeV2Bound({ ...base, policyId: " padded " })).toThrow();
+    expect(() => deriveWebAuthnChallengeV2Bound({ ...base, rpId: "bad host" })).toThrow();
+    expect(() => deriveWebAuthnChallengeV2Bound({ ...base, exp: 100 })).toThrow();
+  });
+});
+
 describe("Shared parity vectors: IETF SCITT COSE_Sign1 (scitt-receipt-vectors.json)", () => {
   const vectors = loadVectorFile<{
     jwks: JwksDocument;
@@ -466,6 +578,7 @@ describe("Shared parity vectors: Policy v2 & Concurrency (policy-v2-vectors.json
         action: tc.action,
         jwks: vectors.jwks,
         nowSeconds: tc.now_seconds,
+        nonceStore: new InMemoryPermitNonceStoreV2(),
         ...(tc.dpop_proof
           ? {
               dpop: {

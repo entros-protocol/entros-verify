@@ -21,20 +21,27 @@ import {
   constantTimeEqualString,
   decodeUtf8Strict,
   hexToBytes,
+  isCanonicalAudUri,
   isLowerHex64NonZero,
   isPlainRecord,
+  isPrintableAscii,
+  isValidUnixSeconds,
   utf8Encoder,
 } from "./encoding";
 import {
+  PERMIT_V2_LIMITS,
   WEBAUTHN_ASSERTION_V2_DOMAIN,
+  WEBAUTHN_CHALLENGE_V2_1_DOMAIN,
   WEBAUTHN_CHALLENGE_V2_DOMAIN,
   type EcP256Jwk,
+  type WebAuthnChallengeContextV2_1,
   type WebAuthnVerifyOptions,
   type WebAuthnVerifyResult,
 } from "./types";
 
 const FLAG_UP = 0x01;
 const FLAG_UV = 0x04;
+const MAX_RP_ID_LENGTH = 253;
 
 export interface DerivedWebAuthnChallenge {
   challengeBytes: Uint8Array;
@@ -108,6 +115,74 @@ export function deriveWebAuthnChallengeV2(
     utf8Encoder.encode(
       `${WEBAUTHN_CHALLENGE_V2_DOMAIN}\n${jti}\n${requestDigest}`,
     ),
+  );
+  return {
+    challengeBytes,
+    challengeHex: bytesToHex(challengeBytes),
+    challengeBase64Url: base64UrlEncode(challengeBytes),
+  };
+}
+
+/**
+ * Derives the exact 32-byte context-bound `v2.1` WebAuthn challenge:
+ * `SHA-256("Entros-WebAuthn-Challenge-v2.1\n" || UTF8(JCS({ aud, exp, jti, policy_id, request_digest, rp_id })))`.
+ */
+export function deriveWebAuthnChallengeV2Bound(
+  ctx: WebAuthnChallengeContextV2_1,
+): DerivedWebAuthnChallenge {
+  if (!isLowerHex64NonZero(ctx.jti)) {
+    throw new Error("Permit jti must be a non-zero 64-char lowercase hex string");
+  }
+  if (!isLowerHex64NonZero(ctx.requestDigest)) {
+    throw new Error(
+      "Permit request_digest must be a non-zero 64-char lowercase hex string",
+    );
+  }
+  if (!isCanonicalAudUri(ctx.aud)) {
+    throw new Error("Permit aud must be a canonical RFC 8707 audience URI");
+  }
+  if (
+    typeof ctx.policyId !== "string" ||
+    ctx.policyId.length === 0 ||
+    ctx.policyId.length > PERMIT_V2_LIMITS.maxIdentifierLength ||
+    !isPrintableAscii(ctx.policyId) ||
+    ctx.policyId !== ctx.policyId.trim()
+  ) {
+    throw new Error(
+      "policyId must be a trimmed non-empty printable ASCII string up to 128 chars",
+    );
+  }
+  if (
+    typeof ctx.rpId !== "string" ||
+    ctx.rpId.length === 0 ||
+    ctx.rpId.length > MAX_RP_ID_LENGTH
+  ) {
+    throw new Error(
+      "rpId must be a non-empty visible ASCII string up to 253 chars",
+    );
+  }
+  for (let i = 0; i < ctx.rpId.length; i += 1) {
+    const code = ctx.rpId.charCodeAt(i);
+    if (code < 0x21 || code > 0x7e) {
+      throw new Error(
+        "rpId must be a non-empty visible ASCII string up to 253 chars",
+      );
+    }
+  }
+  if (!isValidUnixSeconds(ctx.exp)) {
+    throw new Error("Challenge exp must fall within canonical Unix second bounds");
+  }
+
+  const tuple = canonicalizeJcs({
+    aud: ctx.aud,
+    exp: ctx.exp,
+    jti: ctx.jti,
+    policy_id: ctx.policyId,
+    request_digest: ctx.requestDigest,
+    rp_id: ctx.rpId,
+  });
+  const challengeBytes = sha256(
+    utf8Encoder.encode(`${WEBAUTHN_CHALLENGE_V2_1_DOMAIN}\n${tuple}`),
   );
   return {
     challengeBytes,

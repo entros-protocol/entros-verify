@@ -21,7 +21,7 @@ import httpx
 
 from entros_verify.canonical import hash_action_v2
 from entros_verify.dpop import DpopJtiStore
-from entros_verify.errors import EntrosApiError
+from entros_verify.errors import EntrosApiError, JwksUnavailableError
 from entros_verify.jwks import JwksCache, JwksKeySource, as_jwks_source
 from entros_verify.jws import b64url_decode_nopad
 from entros_verify.models import (
@@ -37,7 +37,12 @@ from entros_verify.models import (
     WebAuthnAssertionInput,
 )
 from entros_verify.nonce_store import PermitNonceStoreV2
-from entros_verify.policy import verify_agent_permit_v2, verify_agent_permit_v2_async
+from entros_verify.policy import (
+    inspect_agent_permit_v2,
+    inspect_agent_permit_v2_async,
+    verify_agent_permit_v2,
+    verify_agent_permit_v2_async,
+)
 from entros_verify.scitt import (
     ScittVerificationError,
     verify_scitt_receipt,
@@ -641,6 +646,7 @@ class EntrosClient:
         jwks: JwksKeySource | Mapping[str, object] | None = None,
         jwks_ttl_seconds: float = 300.0,
         revoked_kids: set[str] | frozenset[str] | None = None,
+        nonce_store: PermitNonceStoreV2 | None = None,
         timeout_seconds: float = 10.0,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
@@ -649,6 +655,7 @@ class EntrosClient:
             raise ValueError("base_url must be a canonical HTTPS or 127.0.0.1 URI")
         self._base_url = normalized
         self._api_key = api_key
+        self._nonce_store = nonce_store
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._http_client = httpx.Client(timeout=timeout_seconds, transport=transport)
@@ -895,14 +902,20 @@ class EntrosClient:
         expected_audience: str,
         action: CanonicalAction | Mapping[str, object] | None = None,
         expected_request_digest: str | None = None,
+        expected_session_id: str | None = None,
         now_seconds: int | Callable[[], int] | None = None,
+        voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
         webauthn_assertion: WebAuthnAssertionInput | None = None,
         dpop: DpopVerificationInput | None = None,
         dpop_jti_store: DpopJtiStore | None = None,
         nonce_store: PermitNonceStoreV2 | None = None,
         require_registered_nonce: bool = False,
+        allow_replay_without_nonce_store: bool = False,
     ) -> VerificationResult:
-        """Verify an AgentPermit v2 offline against the configured JWKS."""
+        """Verify and consume an AgentPermit v2 offline against the configured JWKS."""
+        effective_store = nonce_store if nonce_store is not None else self._nonce_store
         return verify_agent_permit_v2(
             permit_jws,
             policy=policy,
@@ -910,12 +923,50 @@ class EntrosClient:
             jwks=self._jwks,
             action=action,
             expected_request_digest=expected_request_digest,
+            expected_session_id=expected_session_id,
             now_seconds=now_seconds,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
             webauthn_assertion=webauthn_assertion,
             dpop=dpop,
             dpop_jti_store=dpop_jti_store,
-            nonce_store=nonce_store,
+            nonce_store=effective_store,
             require_registered_nonce=require_registered_nonce,
+            allow_replay_without_nonce_store=allow_replay_without_nonce_store,
+        )
+
+    def inspect_permit_offline(
+        self,
+        permit_jws: str,
+        *,
+        policy: PolicyV2,
+        expected_audience: str,
+        action: CanonicalAction | Mapping[str, object] | None = None,
+        expected_request_digest: str | None = None,
+        expected_session_id: str | None = None,
+        now_seconds: int | Callable[[], int] | None = None,
+        voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
+        webauthn_assertion: WebAuthnAssertionInput | None = None,
+        dpop: DpopVerificationInput | None = None,
+    ) -> VerificationResult:
+        """Inspect an AgentPermit v2 offline without consuming a single-use nonce."""
+        return inspect_agent_permit_v2(
+            permit_jws,
+            policy=policy,
+            expected_audience=expected_audience,
+            jwks=self._jwks,
+            action=action,
+            expected_request_digest=expected_request_digest,
+            expected_session_id=expected_session_id,
+            now_seconds=now_seconds,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
+            webauthn_assertion=webauthn_assertion,
+            dpop=dpop,
         )
 
     def get_receipt(
@@ -942,6 +993,11 @@ class EntrosClient:
 
         try:
             return verify_scitt_receipt(raw_or_b64, jwks=self._jwks, expected_jti=jti)
+        except JwksUnavailableError as exc:
+            raise EntrosApiError(
+                f"SCITT receipt key fetch failed: {exc}",
+                error_code="state_unavailable",
+            ) from exc
         except ScittVerificationError as exc:
             raise EntrosApiError(f"SCITT receipt verification failed: {exc}") from exc
 
@@ -957,6 +1013,7 @@ class AsyncEntrosClient:
         jwks: JwksKeySource | Mapping[str, object] | None = None,
         jwks_ttl_seconds: float = 300.0,
         revoked_kids: set[str] | frozenset[str] | None = None,
+        nonce_store: PermitNonceStoreV2 | None = None,
         timeout_seconds: float = 10.0,
         transport: httpx.AsyncBaseTransport | None = None,
     ) -> None:
@@ -965,6 +1022,7 @@ class AsyncEntrosClient:
             raise ValueError("base_url must be a canonical HTTPS or 127.0.0.1 URI")
         self._base_url = normalized
         self._api_key = api_key
+        self._nonce_store = nonce_store
         self._timeout_seconds = timeout_seconds
         self._transport = transport
         self._http_client = httpx.AsyncClient(timeout=timeout_seconds, transport=transport)
@@ -1225,13 +1283,19 @@ class AsyncEntrosClient:
         expected_audience: str,
         action: CanonicalAction | Mapping[str, object] | None = None,
         expected_request_digest: str | None = None,
+        expected_session_id: str | None = None,
         now_seconds: int | Callable[[], int] | None = None,
+        voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
         webauthn_assertion: WebAuthnAssertionInput | None = None,
         dpop: DpopVerificationInput | None = None,
         dpop_jti_store: DpopJtiStore | None = None,
         nonce_store: PermitNonceStoreV2 | None = None,
         require_registered_nonce: bool = False,
+        allow_replay_without_nonce_store: bool = False,
     ) -> VerificationResult:
+        effective_store = nonce_store if nonce_store is not None else self._nonce_store
         return await verify_agent_permit_v2_async(
             permit_jws,
             policy=policy,
@@ -1239,12 +1303,50 @@ class AsyncEntrosClient:
             jwks=self._jwks,
             action=action,
             expected_request_digest=expected_request_digest,
+            expected_session_id=expected_session_id,
             now_seconds=now_seconds,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
             webauthn_assertion=webauthn_assertion,
             dpop=dpop,
             dpop_jti_store=dpop_jti_store,
-            nonce_store=nonce_store,
+            nonce_store=effective_store,
             require_registered_nonce=require_registered_nonce,
+            allow_replay_without_nonce_store=allow_replay_without_nonce_store,
+        )
+
+    async def inspect_permit_offline(
+        self,
+        permit_jws: str,
+        *,
+        policy: PolicyV2,
+        expected_audience: str,
+        action: CanonicalAction | Mapping[str, object] | None = None,
+        expected_request_digest: str | None = None,
+        expected_session_id: str | None = None,
+        now_seconds: int | Callable[[], int] | None = None,
+        voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
+        webauthn_assertion: WebAuthnAssertionInput | None = None,
+        dpop: DpopVerificationInput | None = None,
+    ) -> VerificationResult:
+        """Inspect an AgentPermit v2 offline without consuming a single-use nonce."""
+        return await inspect_agent_permit_v2_async(
+            permit_jws,
+            policy=policy,
+            expected_audience=expected_audience,
+            jwks=self._jwks,
+            action=action,
+            expected_request_digest=expected_request_digest,
+            expected_session_id=expected_session_id,
+            now_seconds=now_seconds,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
+            webauthn_assertion=webauthn_assertion,
+            dpop=dpop,
         )
 
     async def get_receipt(
@@ -1274,5 +1376,10 @@ class AsyncEntrosClient:
                 jwks=self._jwks,
                 expected_jti=jti,
             )
+        except JwksUnavailableError as exc:
+            raise EntrosApiError(
+                f"SCITT receipt key fetch failed: {exc}",
+                error_code="state_unavailable",
+            ) from exc
         except ScittVerificationError as exc:
             raise EntrosApiError(f"SCITT receipt verification failed: {exc}") from exc

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import functools
 import inspect
 import time
@@ -19,17 +20,24 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from typing import Literal, Protocol, runtime_checkable
 
+from pydantic import ValidationError
+
+from entros_verify.canonical import hash_action_v2
 from entros_verify.client import AsyncEntrosClient, StepUpChallengeResponse
+from entros_verify.dpop import DpopJtiStore
+from entros_verify.errors import CanonicalizationError
 from entros_verify.jwks import JwksKeySource
 from entros_verify.models import (
+    DpopVerificationInput,
     OperatingProfile,
     PolicyV2,
     RefusalCode,
     VerificationResult,
     VoiceLivenessVerdict,
+    WebAuthnAssertionInput,
 )
 from entros_verify.nonce_store import PermitNonceStoreV2
-from entros_verify.policy import verify_agent_permit_v2_async
+from entros_verify.policy import inspect_agent_permit_v2_async, verify_agent_permit_v2_async
 from entros_verify.voice import (
     VoiceAnalyzeResponse,
     VoiceStreamCodec,
@@ -144,6 +152,7 @@ class EntrosVoiceFirewall:
         *,
         client: AsyncEntrosClient | None = None,
         jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
         operating_profile: OperatingProfile = "webrtc_16k",
         stream_factory: Callable[[str], VoiceStreamSinkProtocol] | None = None,
         clock: Callable[[], int] | None = None,
@@ -153,6 +162,7 @@ class EntrosVoiceFirewall:
             raise ValueError("max_sessions must be >= 1")
         self._client = client
         self._jwks = jwks if jwks is not None else (client.jwks if client is not None else None)
+        self._revoked_kids = frozenset(revoked_kids) if revoked_kids is not None else None
         self._operating_profile = operating_profile
         self._stream_factory = stream_factory
         self._clock = clock or (lambda: int(time.time()))
@@ -203,6 +213,7 @@ class EntrosVoiceFirewall:
         res = await verify_voice_liveness_verdict_async(
             verdict_jws,
             jwks=self._jwks,
+            revoked_kids=self._revoked_kids,
             now_seconds=now,
         )
         if not res.ok or res.verdict is None:
@@ -306,6 +317,42 @@ class EntrosVoiceFirewall:
         return self.get_latest_verdict(session_id)
 
 
+def _is_framework_context_arg(
+    param_name: str,
+    value: object,
+    *,
+    is_first_param: bool,
+    context_params: frozenset[str],
+) -> bool:
+    if param_name in context_params:
+        return True
+    if is_first_param and param_name in ("self", "cls"):
+        return True
+    if isinstance(value, (str, bytes, int, float, bool, list, dict, tuple, type(None))):
+        return False
+    return type(value).__name__ in ("RunContext", "Context", "ToolContext")
+
+
+def _active_voice_alert_reason(
+    verdict: VoiceLivenessVerdict,
+    policy: PolicyV2,
+) -> RefusalCode | None:
+    if verdict.verdict == "likely_synthetic":
+        return RefusalCode.VOICE_VERDICT_NOT_ALLOWED
+    voice_rules = policy.voice_rules
+    max_spans = voice_rules.max_partial_spoof_spans if voice_rules is not None else 0
+    max_prob = voice_rules.max_partial_spoof_probability if voice_rules is not None else None
+    reject_drift = voice_rules.reject_on_consistency_drift if voice_rules is not None else True
+    if len(verdict.partial_spoof_spans) > max_spans or (
+        max_prob is not None
+        and any(span.spoof_probability > max_prob for span in verdict.partial_spoof_spans)
+    ):
+        return RefusalCode.PARTIAL_SPOOF_DETECTED
+    if reject_drift and verdict.consistency_drift.status == "elevated":
+        return RefusalCode.CONSISTENCY_DRIFT_EXCEEDED
+    return None
+
+
 def entros_voice_gate(
     *,
     policy: PolicyV2,
@@ -319,6 +366,12 @@ def entros_voice_gate(
     step_up_mode: LiveKitStepUpMode = "sep_1036",
     subject: str | None = None,
     actor: Mapping[str, object] | None = None,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    dpop_jti_store: DpopJtiStore | None = None,
+    context_params: set[str] | frozenset[str] | None = None,
+    block_voice_only_permits_on_active_alert: bool = True,
     require_registered_nonce: bool = False,
     raise_on_block: bool = False,
     clock: Callable[[], int] | None = None,
@@ -328,87 +381,139 @@ def entros_voice_gate(
     When no valid permit is attached and the active session verdict is suspicious,
     insufficient_signal, or missing, triggers SEP-1036 or OIDC CIBA Passkey step-up
     instead of executing the privileged tool. Enforces session continuity binding
-    between the presented permit and the active call session_id.
+    between the presented permit, tool arguments, and the active call session_id.
     """
     now_fn = clock or (lambda: int(time.time()))
+    excluded_context = frozenset(context_params or ())
+
+    def _deny_or_raise(
+        reason: RefusalCode,
+        detail: str,
+        *,
+        now: int,
+        decision: str = "deny",
+        step_up_required: bool | None = None,
+        verification: VerificationResult | None = None,
+    ) -> dict[str, object]:
+        eff_verification = verification or VerificationResult(
+            ok=False,
+            decision="unavailable" if decision == "unavailable" else "deny",
+            reason=reason,
+            detail=detail,
+            evaluated_at=now,
+        )
+        if raise_on_block:
+            raise EntrosVoiceGateBlocked(reason=reason.value, verification=eff_verification)
+        out: dict[str, object] = {
+            "decision": decision,
+            "reason": reason.value,
+            "detail": detail,
+        }
+        if step_up_required is not None:
+            out["step_up_required"] = step_up_required
+        return out
 
     def _decorator(fn: Callable[..., object]) -> Callable[..., Awaitable[object]]:
         resolved_tool = tool_name or getattr(fn, "__name__", "voice_tool")
         sig = inspect.signature(fn)
+        first_param_name = next(iter(sig.parameters), None)
 
         @functools.wraps(fn)
         async def _wrapper(*args: object, **kwargs: object) -> object:
             call_kwargs = dict(kwargs)
-            session_id_raw = call_kwargs.pop("entros_session_id", None)
-            if session_id_raw is None:
-                session_id_raw = call_kwargs.get("session_id")
-            session_id = session_id_raw if isinstance(session_id_raw, str) else ""
-            permit_raw = call_kwargs.pop("entros_permit", None)
-            if permit_raw is None:
-                permit_raw = call_kwargs.pop("permit_jws", None)
-            permit_jws = permit_raw if isinstance(permit_raw, str) and permit_raw else None
+            entros_session_raw = call_kwargs.pop("entros_session_id", None)
+            p_entros = call_kwargs.pop("entros_permit", None)
+            p_snake = call_kwargs.pop("permit_jws", None)
+            p_camel = call_kwargs.pop("permitJws", None)
             call_sub_raw = call_kwargs.pop("entros_sub", None)
             call_actor_raw = call_kwargs.pop("entros_actor", None)
+            webauthn_raw = call_kwargs.pop("webauthn_assertion", None)
+            dpop_raw = call_kwargs.pop("dpop", None)
 
-            bound = sig.bind_partial(*args, **call_kwargs)
+            now = now_fn()
+            provided_permits = [p for p in (p_entros, p_snake, p_camel) if p is not None]
+            if len(provided_permits) > 1 and any(
+                p != provided_permits[0] for p in provided_permits[1:]
+            ):
+                return _deny_or_raise(
+                    RefusalCode.INVALID_PERMIT,
+                    "Conflicting permit arguments",
+                    now=now,
+                )
+            permit_raw = provided_permits[0] if provided_permits else None
+            permit_jws = permit_raw if isinstance(permit_raw, str) and permit_raw else None
+
+            # Bind complete signature before step-up or nonce consumption.
+            bound = sig.bind(*args, **call_kwargs)
             bound.apply_defaults()
+
+            bound_session_raw = bound.arguments.get("session_id")
+            if (
+                isinstance(entros_session_raw, str)
+                and entros_session_raw
+                and isinstance(bound_session_raw, str)
+                and bound_session_raw
+                and entros_session_raw != bound_session_raw
+            ):
+                return _deny_or_raise(
+                    RefusalCode.CONTINUITY_BROKEN,
+                    "entros_session_id does not match tool session_id argument",
+                    now=now,
+                )
+            if isinstance(entros_session_raw, str) and entros_session_raw:
+                session_id = entros_session_raw
+            elif isinstance(bound_session_raw, str) and bound_session_raw:
+                session_id = bound_session_raw
+            else:
+                session_id = ""
+
+            tool_arguments: dict[str, object] = {}
+            for param_name, param_value in list(bound.arguments.items()):
+                if _is_framework_context_arg(
+                    param_name,
+                    param_value,
+                    is_first_param=(param_name == first_param_name),
+                    context_params=excluded_context,
+                ):
+                    continue
+                try:
+                    snapshot = copy.deepcopy(param_value)
+                except Exception as exc:
+                    return _deny_or_raise(
+                        RefusalCode.REQUEST_DIGEST_MISMATCH,
+                        f"Tool argument '{param_name}' cannot be snapshotted: {type(exc).__name__}",
+                        now=now,
+                    )
+                tool_arguments[param_name] = snapshot
+                bound.arguments[param_name] = snapshot
+
             action: dict[str, object] = {
                 "kind": "voice.tool_call",
                 "server": server,
                 "tool": resolved_tool,
-                "arguments": dict(bound.arguments),
+                "arguments": tool_arguments,
             }
-            now = now_fn()
+            try:
+                hash_action_v2(action)
+            except CanonicalizationError as exc:
+                return _deny_or_raise(
+                    RefusalCode.REQUEST_DIGEST_MISMATCH,
+                    f"Tool action failed canonicalization: {exc}",
+                    now=now,
+                )
 
             latest = firewall.get_latest_verdict(session_id) if (firewall and session_id) else None
             if permit_jws is None:
                 verdict_val = latest.verdict.verdict if latest is not None else "insufficient_signal"
-                if verdict_val == "likely_synthetic":
-                    if raise_on_block:
-                        raise EntrosVoiceGateBlocked(reason=RefusalCode.VOICE_VERDICT_NOT_ALLOWED.value)
-                    return {
-                        "decision": "deny",
-                        "reason": RefusalCode.VOICE_VERDICT_NOT_ALLOWED.value,
-                        "step_up_required": False,
-                    }
-
                 if latest is not None:
-                    voice_rules = policy.voice_rules
-                    max_spans = voice_rules.max_partial_spoof_spans if voice_rules is not None else 0
-                    max_prob = (
-                        voice_rules.max_partial_spoof_probability
-                        if voice_rules is not None
-                        else None
-                    )
-                    reject_drift = (
-                        voice_rules.reject_on_consistency_drift if voice_rules is not None else True
-                    )
-                    if len(latest.verdict.partial_spoof_spans) > max_spans or (
-                        max_prob is not None
-                        and any(
-                            span.spoof_probability > max_prob
-                            for span in latest.verdict.partial_spoof_spans
+                    alert_reason = _active_voice_alert_reason(latest.verdict, policy)
+                    if alert_reason is not None:
+                        return _deny_or_raise(
+                            alert_reason,
+                            f"Active session voice verdict blocked tool execution: {alert_reason.value}",
+                            now=now,
+                            step_up_required=False,
                         )
-                    ):
-                        if raise_on_block:
-                            raise EntrosVoiceGateBlocked(
-                                reason=RefusalCode.PARTIAL_SPOOF_DETECTED.value
-                            )
-                        return {
-                            "decision": "deny",
-                            "reason": RefusalCode.PARTIAL_SPOOF_DETECTED.value,
-                            "step_up_required": False,
-                        }
-                    if reject_drift and latest.verdict.consistency_drift.status == "elevated":
-                        if raise_on_block:
-                            raise EntrosVoiceGateBlocked(
-                                reason=RefusalCode.CONSISTENCY_DRIFT_EXCEEDED.value
-                            )
-                        return {
-                            "decision": "deny",
-                            "reason": RefusalCode.CONSISTENCY_DRIFT_EXCEEDED.value,
-                            "step_up_required": False,
-                        }
 
                 active_client = client or (firewall.client if firewall else None)
                 step_up_resp: StepUpChallengeResponse | None = None
@@ -459,24 +564,88 @@ def entros_voice_gate(
                 }
 
             if not session_id:
-                mismatch_reason = RefusalCode.CONTINUITY_BROKEN.value
-                mismatch_detail = "Active LiveKit session_id is required to verify session continuity"
-                if raise_on_block:
-                    raise EntrosVoiceGateBlocked(
-                        reason=mismatch_reason,
-                        verification=VerificationResult(
-                            ok=False,
-                            decision="deny",
-                            reason=RefusalCode.CONTINUITY_BROKEN,
-                            detail=mismatch_detail,
-                            evaluated_at=now,
-                        ),
+                return _deny_or_raise(
+                    RefusalCode.CONTINUITY_BROKEN,
+                    "Active LiveKit session_id is required to verify session continuity",
+                    now=now,
+                )
+
+            webauthn_input: WebAuthnAssertionInput | None = None
+            if isinstance(webauthn_raw, WebAuthnAssertionInput):
+                webauthn_input = webauthn_raw
+            elif isinstance(webauthn_raw, Mapping):
+                try:
+                    webauthn_input = WebAuthnAssertionInput.model_validate(webauthn_raw)
+                except ValidationError:
+                    return _deny_or_raise(
+                        RefusalCode.WEBAUTHN_ASSERTION_INVALID,
+                        "Malformed webauthn_assertion payload",
+                        now=now,
                     )
-                return {
-                    "decision": "deny",
-                    "reason": mismatch_reason,
-                    "detail": mismatch_detail,
-                }
+            elif webauthn_raw is not None:
+                return _deny_or_raise(
+                    RefusalCode.WEBAUTHN_ASSERTION_INVALID,
+                    "Malformed webauthn_assertion payload",
+                    now=now,
+                )
+
+            dpop_input: DpopVerificationInput | None = None
+            if isinstance(dpop_raw, DpopVerificationInput):
+                dpop_input = dpop_raw
+            elif isinstance(dpop_raw, Mapping):
+                try:
+                    dpop_input = DpopVerificationInput.model_validate(dpop_raw)
+                except ValidationError:
+                    return _deny_or_raise(
+                        RefusalCode.DPOP_PROOF_INVALID,
+                        "Malformed dpop verification payload",
+                        now=now,
+                    )
+            elif dpop_raw is not None:
+                return _deny_or_raise(
+                    RefusalCode.DPOP_PROOF_INVALID,
+                    "Malformed dpop verification payload",
+                    now=now,
+                )
+
+            # When continuous voice monitoring has recorded a newer spoof/drift alert on
+            # this session, block voice-only permits without burning their nonce while still
+            # allowing separately approved Passkey step-up permits carrying webauthn_uv.
+            if block_voice_only_permits_on_active_alert and latest is not None:
+                alert_reason = _active_voice_alert_reason(latest.verdict, policy)
+                if alert_reason is not None:
+                    inspected = await inspect_agent_permit_v2_async(
+                        permit_jws,
+                        policy=policy,
+                        expected_audience=audience,
+                        jwks=jwks,
+                        action=action,
+                        expected_session_id=session_id,
+                        now_seconds=now_fn,
+                        voice_jwks=voice_jwks,
+                        scitt_jwks=scitt_jwks,
+                        revoked_kids=revoked_kids,
+                        webauthn_assertion=webauthn_input,
+                        dpop=dpop_input,
+                    )
+                    if not inspected.ok or inspected.permit is None:
+                        reason = inspected.reason or RefusalCode.INVALID_PERMIT
+                        return _deny_or_raise(
+                            reason,
+                            inspected.detail or "AgentPermit v2 verification failed",
+                            now=inspected.evaluated_at,
+                            decision=inspected.decision,
+                            verification=inspected,
+                        )
+                    if (
+                        "webauthn_uv" not in inspected.permit.modality
+                        and latest.verdict.iat >= inspected.permit.freshness_verified_at
+                    ):
+                        return _deny_or_raise(
+                            alert_reason,
+                            "Newer active session voice alert invalidated voice-only permit",
+                            now=now_fn(),
+                        )
 
             result = await verify_agent_permit_v2_async(
                 permit_jws,
@@ -486,20 +655,26 @@ def entros_voice_gate(
                 action=action,
                 expected_session_id=session_id,
                 now_seconds=now_fn,
+                voice_jwks=voice_jwks,
+                scitt_jwks=scitt_jwks,
+                revoked_kids=revoked_kids,
+                webauthn_assertion=webauthn_input,
+                dpop=dpop_input,
+                dpop_jti_store=dpop_jti_store,
                 nonce_store=nonce_store,
                 require_registered_nonce=require_registered_nonce,
             )
             if not result.ok or result.permit is None:
-                reason = result.reason.value if result.reason else "denied"
+                deny_reason = result.reason.value if result.reason else "denied"
                 if raise_on_block:
-                    raise EntrosVoiceGateBlocked(reason=reason, verification=result)
+                    raise EntrosVoiceGateBlocked(reason=deny_reason, verification=result)
                 return {
                     "decision": result.decision,
-                    "reason": reason,
+                    "reason": deny_reason,
                     "detail": result.detail,
                 }
 
-            output = fn(*args, **call_kwargs)
+            output = fn(*bound.args, **bound.kwargs)
             if inspect.isawaitable(output):
                 return await output
             return output

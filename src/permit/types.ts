@@ -5,6 +5,7 @@
 
 export const AGENT_PERMIT_V2_DOMAIN = "Entros-Agent-Permit-v2";
 export const WEBAUTHN_CHALLENGE_V2_DOMAIN = "Entros-WebAuthn-Challenge-v2";
+export const WEBAUTHN_CHALLENGE_V2_1_DOMAIN = "Entros-WebAuthn-Challenge-v2.1";
 export const WEBAUTHN_ASSERTION_V2_DOMAIN = "Entros-WebAuthn-Assertion-v2";
 export const VOICE_VERDICT_TYP = "entros-voice-liveness+jwt";
 export const AGENT_PERMIT_V2_TYP = "entros-agent-permit+jwt";
@@ -267,6 +268,17 @@ export interface EcP256Jwk {
   y: string;
 }
 
+export type WebAuthnChallengeVersion = "v2" | "v2.1";
+
+export interface WebAuthnChallengeContextV2_1 {
+  jti: string;
+  requestDigest: string;
+  aud: string;
+  policyId: string;
+  rpId: string;
+  exp: number;
+}
+
 export interface WebAuthnAssertionInput {
   credential_id: string | Uint8Array;
   authenticator_data: string | Uint8Array;
@@ -426,7 +438,10 @@ export interface VerifyAgentPermitV2Input {
   scittJwks?: JwksSource;
   revokedKids?: ReadonlySet<string> | readonly string[];
   nowSeconds?: number | (() => number);
-  webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
+  webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge"> & {
+    challengeVersion?: WebAuthnChallengeVersion;
+    challengeExp?: number;
+  };
   dpop?: {
     proof: string;
     htm: string;
@@ -436,6 +451,11 @@ export interface VerifyAgentPermitV2Input {
   };
   nonceStore?: PermitNonceStoreV2;
   requireRegisteredNonce?: boolean;
+  /**
+   * Explicitly opt out of single-use nonce consumption during `verifyAgentPermitV2`.
+   * Leave unset/false for execution boundaries; prefer `inspectAgentPermitV2` for read-only inspection.
+   */
+  allowReplayWithoutNonceStore?: boolean;
 }
 
 export type VerifyAgentPermitV2Result =

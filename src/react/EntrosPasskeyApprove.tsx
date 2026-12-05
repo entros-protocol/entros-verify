@@ -11,8 +11,14 @@ import { useCallback, useState } from "react";
 import type { CSSProperties, ReactElement, ReactNode } from "react";
 
 import { base64UrlDecodeStrict, base64UrlEncode } from "../permit/encoding";
-import type { WebAuthnAssertionInput } from "../permit/types";
-import { deriveWebAuthnChallengeV2 } from "../permit/webauthn";
+import type {
+  WebAuthnAssertionInput,
+  WebAuthnChallengeVersion,
+} from "../permit/types";
+import {
+  deriveWebAuthnChallengeV2,
+  deriveWebAuthnChallengeV2Bound,
+} from "../permit/webauthn";
 
 export interface EntrosPasskeyApproveError {
   code:
@@ -30,6 +36,14 @@ export interface EntrosPasskeyApproveProps {
   requestDigest: string;
   /** Relying Party ID matching the approval origin host. */
   rpId: string;
+  /** Challenge derivation version. Defaults to "v2" for compatibility; use "v2.1" to bind aud, policyId, rpId, and exp. */
+  challengeVersion?: WebAuthnChallengeVersion;
+  /** Canonical RFC 8707 audience URI required when challengeVersion is "v2.1". */
+  aud?: string;
+  /** Policy identifier required when challengeVersion is "v2.1". */
+  policyId?: string;
+  /** Challenge expiration Unix timestamp (seconds) required when challengeVersion is "v2.1". */
+  exp?: number;
   /** Optional list of Base64URL credential IDs permitted to sign. */
   allowCredentialIds?: readonly string[];
   /** Timeout in milliseconds for the browser Passkey prompt. Default 60,000. */
@@ -74,10 +88,30 @@ export function EntrosPasskeyApprove(
 
     let challengeBytes: Uint8Array;
     try {
-      challengeBytes = deriveWebAuthnChallengeV2(
-        props.jti,
-        props.requestDigest,
-      ).challengeBytes;
+      if (props.challengeVersion === "v2.1") {
+        if (
+          props.aud === undefined ||
+          props.policyId === undefined ||
+          props.exp === undefined
+        ) {
+          throw new Error(
+            "challengeVersion 'v2.1' requires aud, policyId, and exp",
+          );
+        }
+        challengeBytes = deriveWebAuthnChallengeV2Bound({
+          jti: props.jti,
+          requestDigest: props.requestDigest,
+          aud: props.aud,
+          policyId: props.policyId,
+          rpId: props.rpId,
+          exp: props.exp,
+        }).challengeBytes;
+      } else {
+        challengeBytes = deriveWebAuthnChallengeV2(
+          props.jti,
+          props.requestDigest,
+        ).challengeBytes;
+      }
     } catch (error) {
       setStatus("error");
       props.onError?.({
@@ -157,9 +191,13 @@ export function EntrosPasskeyApprove(
     }
   }, [
     props.allowCredentialIds,
+    props.aud,
+    props.challengeVersion,
+    props.exp,
     props.jti,
     props.onApproved,
     props.onError,
+    props.policyId,
     props.requestDigest,
     props.rpId,
     props.timeoutMs,

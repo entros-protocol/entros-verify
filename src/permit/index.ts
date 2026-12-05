@@ -15,6 +15,7 @@ export {
   PERMIT_V2_LIMITS,
   VOICE_VERDICT_TYP,
   WEBAUTHN_ASSERTION_V2_DOMAIN,
+  WEBAUTHN_CHALLENGE_V2_1_DOMAIN,
   WEBAUTHN_CHALLENGE_V2_DOMAIN,
 } from "./types";
 export type {
@@ -60,6 +61,8 @@ export type {
   VoiceSignalQuality,
   VoiceVerdictDecision,
   WebAuthnAssertionInput,
+  WebAuthnChallengeContextV2_1,
+  WebAuthnChallengeVersion,
   WebAuthnVerifyOptions,
   WebAuthnVerifyResult,
 } from "./types";
@@ -104,6 +107,7 @@ export type { ParsedCompactJws, VerifyEdDsaJwsResult } from "./jws";
 export {
   computeWebAuthnAssertionDigestV2,
   deriveWebAuthnChallengeV2,
+  deriveWebAuthnChallengeV2Bound,
   parseAuthenticatorData,
   verifyWebAuthnAssertionV2,
 } from "./webauthn";
@@ -130,10 +134,15 @@ export type {
 
 export {
   evaluatePolicyV2,
+  inspectAgentPermitV2,
   parseAgentPermitV2Claims,
   verifyAgentPermitV2,
 } from "./policy";
-export type { EvaluatePolicyV2Input, EvaluatePolicyV2Result } from "./policy";
+export type {
+  EvaluatePolicyV2Input,
+  EvaluatePolicyV2Result,
+  InspectAgentPermitV2Input,
+} from "./policy";
 
 export {
   createPermitApiClient,

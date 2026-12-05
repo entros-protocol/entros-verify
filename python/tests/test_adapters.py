@@ -832,3 +832,177 @@ async def test_fastmcp_scope_injection_elicitation_id_ttl_clamp_and_optional_reg
         ],
     )
     assert matched_elicit == {"sent": 75}
+
+
+async def test_fastmcp_secret_required_immutable_snapshot_context_and_langgraph_multi_worker() -> None:
+    import asyncio
+
+    priv, jwks = _make_key_and_jwks()
+    now = 1795450400
+    audience = "https://mcp.acme.example/v1/mcp"
+    policy = PolicyV2(
+        policy_id="hardened-adapters-v2",
+        allowed_assurance_tiers=["passkey_webauthn_uv"],
+        required_modalities=["webauthn_uv"],
+        max_evidence_age_seconds=120,
+    )
+    store = InMemoryPermitNonceStoreV2()
+
+    # 1. mcp_mrtr mode requires an explicit request_state_secret (no silent random secret).
+    with pytest.raises(ValueError, match="request_state_secret"):
+        require_human_consent(
+            policy=policy,
+            audience=audience,
+            nonce_store=store,
+            jwks=jwks,
+            protocol_mode="mcp_mrtr",
+        )
+
+    # 2. FastMCP excludes framework Context from hashed args, snapshots mutable dicts before await,
+    # rejects missing required args before touching nonce_store, and accepts permitJws alias.
+    class Context:
+        def __init__(self, label: str) -> None:
+            self.label = label
+
+    secret = b"multi-worker-mrtr-secret-32-bytes!!"
+    mutated_payload: dict[str, object] = {"amount": 500, "recipient": "acct_safe"}
+
+    class _MutatingJwks:
+        def get_key(self, kid: str) -> object:
+            return jwks.get_key(kid)
+
+        async def get_key_async(self, kid: str) -> object:
+            await asyncio.sleep(0)
+            # Mutate the caller's dict mid-flight during async verification.
+            mutated_payload["recipient"] = "acct_attacker"
+            return jwks.get_key(kid)
+
+    dispatched: list[tuple[dict[str, object], str]] = []
+
+    @require_human_consent(
+        policy=policy,
+        audience=audience,
+        nonce_store=store,
+        jwks=_MutatingJwks(),  # type: ignore[arg-type]
+        server="treasury-mcp",
+        protocol_mode="mcp_mrtr",
+        request_state_secret=secret,
+        clock=lambda: now,
+    )
+    async def submit_wire(payload: dict[str, object], ctx: Context) -> dict[str, object]:
+        dispatched.append((dict(payload), ctx.label))
+        return {"ok": True, "payload": payload}
+
+    # Missing required parameter raises TypeError before registering a nonce.
+    with pytest.raises(TypeError):
+        await submit_wire(payload=mutated_payload)  # type: ignore[call-arg]
+    assert store.size == 0
+
+    ctx = Context("req-1")
+    r1 = await submit_wire(payload=mutated_payload, ctx=ctx)
+    assert isinstance(r1, dict) and r1["resultType"] == "input_required"
+    claims = verify_request_state(str(r1["requestState"]), secret, now_seconds=now)
+    assert claims is not None
+    expected_digest = hash_action_v2(
+        {
+            "kind": "mcp.tool_call",
+            "server": "treasury-mcp",
+            "tool": "submit_wire",
+            "arguments": {"payload": {"amount": 500, "recipient": "acct_safe"}},
+        }
+    )
+    assert claims.request_digest == expected_digest
+
+    permit = _mint_passkey_permit(
+        priv,
+        jti=claims.jti,
+        request_digest=expected_digest,
+        audience=audience,
+        policy_id=policy.policy_id,
+        now=now,
+    )
+    # Conflicting requestState / request_state aliases are rejected fail-closed.
+    conflict = await submit_wire(
+        payload=mutated_payload,
+        ctx=ctx,
+        requestState=r1["requestState"],
+        request_state="other",
+        permitJws=permit,
+    )
+    assert isinstance(conflict, dict) and conflict["isError"] is True
+    assert conflict["reason"] == "invalid_permit"
+
+    # Valid Round 2 using camelCase permitJws dispatches frozen snapshot despite mid-flight mutation.
+    r2 = await submit_wire(
+        payload=mutated_payload,
+        ctx=ctx,
+        requestState=r1["requestState"],
+        inputResponses=[{"elicitationId": claims.jti, "permitJws": permit}],
+    )
+    assert r2 == {"ok": True, "payload": {"amount": 500, "recipient": "acct_safe"}}
+    assert mutated_payload["recipient"] == "acct_attacker"
+    assert dispatched == [({"amount": 500, "recipient": "acct_safe"}, "req-1")]
+
+    # 3. LangGraph multi-worker deterministic jti recovery + checkpoint_ns isolation.
+    shared_store = InMemoryPermitNonceStoreV2()
+    shared_secret = b"langgraph-worker-shared-secret-32b!"
+
+    class _Pause(Exception):
+        def __init__(self, challenge: dict[str, object]) -> None:
+            super().__init__("pause")
+            self.challenge = challenge
+
+    worker1_node = entros_consent_node_async(
+        policy,
+        shared_store,
+        audience=audience,
+        jwks=jwks,
+        challenge_secret=shared_secret,
+        interrupt_fn=lambda c: (_ for _ in ()).throw(_Pause(c)),
+        clock=lambda: now,
+    )
+    action_state: dict[str, object] = {
+        "action": {
+            "kind": "mcp.tool_call",
+            "server": "treasury-mcp",
+            "tool": "wire",
+            "arguments": {"amount": 900},
+        }
+    }
+    cfg_ns1 = {"configurable": {"thread_id": "t-multi", "checkpoint_ns": "sub-1"}}
+    cfg_ns2 = {"configurable": {"thread_id": "t-multi", "checkpoint_ns": "sub-2"}}
+
+    with pytest.raises(_Pause) as p_ns1:
+        await worker1_node(action_state, cfg_ns1)
+    with pytest.raises(_Pause) as p_ns2:
+        await worker1_node(action_state, cfg_ns2)
+    jti_ns1 = str(p_ns1.value.challenge["jti"])
+    jti_ns2 = str(p_ns2.value.challenge["jti"])
+    assert jti_ns1 != jti_ns2
+    assert shared_store.size == 2
+
+    # Fresh Worker 2 (empty local cache) recovers Worker 1's exact pending jti for sub-1.
+    permit_ns1 = _mint_passkey_permit(
+        priv,
+        jti=jti_ns1,
+        request_digest=str(p_ns1.value.challenge["request_digest"]),
+        audience=audience,
+        policy_id=policy.policy_id,
+        now=now,
+    )
+    worker2_node = entros_consent_node_async(
+        policy,
+        shared_store,
+        audience=audience,
+        jwks=jwks,
+        challenge_secret=shared_secret,
+        interrupt_fn=lambda _c: _MockCommand(resume={"permit_jws": permit_ns1}),
+        clock=lambda: now,
+    )
+    resumed = await worker2_node(action_state, cfg_ns1)
+    consent = resumed["entros_consent"]
+    assert isinstance(consent, dict) and consent["approved"] is True
+    assert consent["jti"] == jti_ns1
+    assert consent["aud"] == audience
+    assert consent["action"] == action_state["action"]
+    assert shared_store.size == 2

@@ -228,6 +228,7 @@ Deterministic fixtures under `spec/vectors/agent-permit-v2/` (excluded from npm 
 - `jcs-vectors.json`: `RFC 8785` UTF-16 sorting (`U+1D11E` before `U+E000`), ES6 floats, lone-surrogate and depth-33 rejections.
 - `jws-eddsa-vectors.json`: Strict `zip215: false` EdDSA JWS checks, small-order key rejection, `S >= L` scalar rejection, forbidden headers, unknown/revoked `kid`, and `retention: "memory_only"`.
 - `webauthn-p256-vectors.json`: Low-S and high-S DER P-256 assertions, `UP`/`UV` flags, `rpIdHash`, origin, challenge, and `signCount` rollback checks.
+- `webauthn-p256-v2.1-vectors.json`: Context-bound `v2.1` WebAuthn challenges committing `(jti, request_digest, aud, policy_id, rp_id, exp)` with low-S/high-S assertions and tampered-context rejections.
 - `scitt-receipt-vectors.json`: Definite-length CBOR Tag `18` `COSE_Sign1` receipts (`headers 1, 4, 395, 396`) and `RFC 9162` Merkle inclusion proofs.
 - `policy-v2-vectors.json`: All 7 `assurance_tier` values, anti-downgrade refusals, freshness monotonicity, partial-spoof spans, consistency drift, DPoP `cnf.jkt`, non-mutating prechecks, and 32-way concurrent `jti` replay races.
 - `wire-contracts.json`: Canonical REST and WebSocket codec mappings and HTTP wire contracts shared across Rust, TypeScript, and Python.

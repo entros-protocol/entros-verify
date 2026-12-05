@@ -17,16 +17,26 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import copy
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING
 
+from pydantic import ValidationError
+
+from entros_verify.dpop import DpopJtiStore
 from entros_verify.jwks import JwksKeySource
-from entros_verify.models import PolicyV2, RefusalCode, VoiceLivenessVerdict
+from entros_verify.models import (
+    DpopVerificationInput,
+    PolicyV2,
+    RefusalCode,
+    VoiceLivenessVerdict,
+    WebAuthnAssertionInput,
+)
 from entros_verify.nonce_store import PermitNonceStoreV2
-from entros_verify.policy import verify_agent_permit_v2_async
+from entros_verify.policy import inspect_agent_permit_v2_async, verify_agent_permit_v2_async
 from entros_verify.voice import verify_voice_liveness_verdict_async
 
 if TYPE_CHECKING:
@@ -186,12 +196,42 @@ class _FunctionCallExtraction:
     permit_jws: str | None
 
 
+def _is_non_call_function_frame(frame: object) -> bool:
+    if hasattr(frame, "result"):
+        return True
+    for cls in type(frame).__mro__:
+        lower_name = cls.__name__.lower()
+        if "result" in lower_name or "cancel" in lower_name:
+            return True
+    return False
+
+
+def _active_voice_alert_reason(
+    verdict: VoiceLivenessVerdict,
+    policy: PolicyV2,
+) -> RefusalCode | None:
+    if verdict.verdict == "likely_synthetic":
+        return RefusalCode.VOICE_VERDICT_NOT_ALLOWED
+    voice_rules = policy.voice_rules
+    max_spans = voice_rules.max_partial_spoof_spans if voice_rules is not None else 0
+    max_prob = voice_rules.max_partial_spoof_probability if voice_rules is not None else None
+    reject_drift = voice_rules.reject_on_consistency_drift if voice_rules is not None else True
+    if len(verdict.partial_spoof_spans) > max_spans or (
+        max_prob is not None
+        and any(span.spoof_probability > max_prob for span in verdict.partial_spoof_spans)
+    ):
+        return RefusalCode.PARTIAL_SPOOF_DETECTED
+    if reject_drift and verdict.consistency_drift.status == "elevated":
+        return RefusalCode.CONSISTENCY_DRIFT_EXCEEDED
+    return None
+
+
 def _extract_function_call_fields(frame: object) -> _FunctionCallExtraction | None:
-    """Recognize FunctionCallInProgressFrame or duck-typed tool-call frames fail-closed."""
+    """Recognize actionable FunctionCallInProgressFrame or duck-typed tool-call frames only."""
     if isinstance(frame, (EntrosStepUpRequiredFrame, EntrosVoiceVerdictFrame)):
         return None
     is_known = isinstance(frame, FunctionCallInProgressFrame)
-    if not is_known and not hasattr(frame, "function_name"):
+    if not is_known and (not hasattr(frame, "function_name") or _is_non_call_function_frame(frame)):
         return None
 
     fn_name = getattr(frame, "function_name", None)
@@ -268,6 +308,11 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
         audience: str,
         jwks: JwksKeySource | Mapping[str, object],
         nonce_store: PermitNonceStoreV2,
+        voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+        revoked_kids: set[str] | frozenset[str] | None = None,
+        dpop_jti_store: DpopJtiStore | None = None,
+        block_voice_only_permits_on_active_alert: bool = True,
         audio_tap_callback: Callable[[bytes, int], Awaitable[None]] | None = None,
         on_audio_tap_error: Callable[[Exception], None] | None = None,
         max_pending_audio_taps: int = 64,
@@ -286,6 +331,11 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
         self._audience = audience
         self._jwks = jwks
         self._nonce_store = nonce_store
+        self._voice_jwks = voice_jwks
+        self._scitt_jwks = scitt_jwks
+        self._revoked_kids = frozenset(revoked_kids) if revoked_kids is not None else None
+        self._dpop_jti_store = dpop_jti_store
+        self._block_voice_only_permits_on_active_alert = block_voice_only_permits_on_active_alert
         self._audio_tap_callback = audio_tap_callback
         self._on_audio_tap_error = on_audio_tap_error
         self._max_pending_audio_taps = max_pending_audio_taps
@@ -336,7 +386,8 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
         now = self._clock() if now_seconds is None else now_seconds
         res = await verify_voice_liveness_verdict_async(
             verdict_jws,
-            jwks=self._jwks,
+            jwks=self._voice_jwks or self._jwks,
+            revoked_kids=self._revoked_kids,
             now_seconds=now,
         )
         if not res.ok or res.verdict is None:
@@ -461,17 +512,49 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
 
             fn_name = call_fields.function_name
             tool_call_id = call_fields.tool_call_id
-            arguments = call_fields.arguments
             permit_jws = call_fields.permit_jws
             if not self._is_gated(fn_name):
                 await self.push_frame(frame, direction)
                 return
 
-            if permit_jws is None and self._permit_resolver is not None:
-                permit_jws = await self._permit_resolver(fn_name, tool_call_id, arguments)
+            try:
+                arguments_snapshot: dict[str, object] = copy.deepcopy(dict(call_fields.arguments))
+            except Exception:
+                await self.push_frame(
+                    EntrosStepUpRequiredFrame(
+                        session_id=self._session_id,
+                        function_name=fn_name,
+                        tool_call_id=tool_call_id,
+                        reason=RefusalCode.REQUEST_DIGEST_MISMATCH.value,
+                        policy_id=self._policy.policy_id,
+                    ),
+                    direction,
+                )
+                return
 
+            if permit_jws is None and self._permit_resolver is not None:
+                permit_jws = await self._permit_resolver(
+                    fn_name,
+                    tool_call_id,
+                    copy.deepcopy(arguments_snapshot),
+                )
+
+            active_verdict = self._active_verdict()
             if not permit_jws:
-                active_verdict = self._active_verdict()
+                if active_verdict is not None:
+                    alert_reason = _active_voice_alert_reason(active_verdict, self._policy)
+                    if alert_reason is not None:
+                        await self.push_frame(
+                            EntrosStepUpRequiredFrame(
+                                session_id=self._session_id,
+                                function_name=fn_name,
+                                tool_call_id=tool_call_id,
+                                reason=alert_reason.value,
+                                policy_id=self._policy.policy_id,
+                            ),
+                            direction,
+                        )
+                        return
                 verdict_label = (
                     active_verdict.verdict
                     if active_verdict is not None
@@ -489,12 +572,127 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
                 )
                 return
 
+            webauthn_raw = getattr(frame, "webauthn_assertion", None)
+            webauthn_input: WebAuthnAssertionInput | None = None
+            if isinstance(webauthn_raw, WebAuthnAssertionInput):
+                webauthn_input = webauthn_raw
+            elif isinstance(webauthn_raw, Mapping):
+                try:
+                    webauthn_input = WebAuthnAssertionInput.model_validate(webauthn_raw)
+                except ValidationError:
+                    await self.push_frame(
+                        EntrosStepUpRequiredFrame(
+                            session_id=self._session_id,
+                            function_name=fn_name,
+                            tool_call_id=tool_call_id,
+                            reason=RefusalCode.WEBAUTHN_ASSERTION_INVALID.value,
+                            policy_id=self._policy.policy_id,
+                        ),
+                        direction,
+                    )
+                    return
+            elif webauthn_raw is not None:
+                await self.push_frame(
+                    EntrosStepUpRequiredFrame(
+                        session_id=self._session_id,
+                        function_name=fn_name,
+                        tool_call_id=tool_call_id,
+                        reason=RefusalCode.WEBAUTHN_ASSERTION_INVALID.value,
+                        policy_id=self._policy.policy_id,
+                    ),
+                    direction,
+                )
+                return
+
+            dpop_raw = getattr(frame, "dpop", None)
+            dpop_input: DpopVerificationInput | None = None
+            if isinstance(dpop_raw, DpopVerificationInput):
+                dpop_input = dpop_raw
+            elif isinstance(dpop_raw, Mapping):
+                try:
+                    dpop_input = DpopVerificationInput.model_validate(dpop_raw)
+                except ValidationError:
+                    await self.push_frame(
+                        EntrosStepUpRequiredFrame(
+                            session_id=self._session_id,
+                            function_name=fn_name,
+                            tool_call_id=tool_call_id,
+                            reason=RefusalCode.DPOP_PROOF_INVALID.value,
+                            policy_id=self._policy.policy_id,
+                        ),
+                        direction,
+                    )
+                    return
+            elif dpop_raw is not None:
+                await self.push_frame(
+                    EntrosStepUpRequiredFrame(
+                        session_id=self._session_id,
+                        function_name=fn_name,
+                        tool_call_id=tool_call_id,
+                        reason=RefusalCode.DPOP_PROOF_INVALID.value,
+                        policy_id=self._policy.policy_id,
+                    ),
+                    direction,
+                )
+                return
+
             action: dict[str, object] = {
                 "kind": "voice.tool_call",
                 "server": self._server,
                 "tool": fn_name,
-                "arguments": dict(arguments),
+                "arguments": arguments_snapshot,
             }
+
+            if self._block_voice_only_permits_on_active_alert and active_verdict is not None:
+                alert_reason = _active_voice_alert_reason(active_verdict, self._policy)
+                if alert_reason is not None:
+                    inspected = await inspect_agent_permit_v2_async(
+                        permit_jws,
+                        policy=self._policy,
+                        expected_audience=self._audience,
+                        jwks=self._jwks,
+                        action=action,
+                        expected_session_id=self._session_id,
+                        now_seconds=self._clock,
+                        voice_jwks=self._voice_jwks,
+                        scitt_jwks=self._scitt_jwks,
+                        revoked_kids=self._revoked_kids,
+                        webauthn_assertion=webauthn_input,
+                        dpop=dpop_input,
+                    )
+                    if not inspected.ok or inspected.permit is None:
+                        reason = (
+                            inspected.reason.value
+                            if inspected.reason
+                            else RefusalCode.INVALID_PERMIT.value
+                        )
+                        await self.push_frame(
+                            EntrosStepUpRequiredFrame(
+                                session_id=self._session_id,
+                                function_name=fn_name,
+                                tool_call_id=tool_call_id,
+                                reason=reason,
+                                policy_id=self._policy.policy_id,
+                            ),
+                            direction,
+                        )
+                        return
+                    if (
+                        "webauthn_uv" not in inspected.permit.modality
+                        and active_verdict.iat >= inspected.permit.freshness_verified_at
+                    ):
+                        await self.push_frame(
+                            EntrosStepUpRequiredFrame(
+                                session_id=self._session_id,
+                                function_name=fn_name,
+                                tool_call_id=tool_call_id,
+                                reason=alert_reason.value,
+                                policy_id=self._policy.policy_id,
+                            ),
+                            direction,
+                        )
+                        return
+
             result = await verify_agent_permit_v2_async(
                 permit_jws,
                 policy=self._policy,
@@ -503,6 +701,12 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
                 action=action,
                 expected_session_id=self._session_id,
                 now_seconds=self._clock,
+                voice_jwks=self._voice_jwks,
+                scitt_jwks=self._scitt_jwks,
+                revoked_kids=self._revoked_kids,
+                webauthn_assertion=webauthn_input,
+                dpop=dpop_input,
+                dpop_jti_store=self._dpop_jti_store,
                 nonce_store=self._nonce_store,
                 require_registered_nonce=self._require_registered_nonce,
             )
@@ -519,6 +723,25 @@ class EntrosVoiceFirewallProcessor(FrameProcessor):
                     direction,
                 )
                 return
+
+            # Detach and restore the verified snapshot so mid-flight mutations cannot reach
+            # downstream handlers.
+            verified_args = copy.deepcopy(arguments_snapshot)
+            try:
+                setattr(frame, "arguments", verified_args)  # noqa: B010
+            except Exception:
+                if getattr(frame, "arguments", None) != verified_args:
+                    await self.push_frame(
+                        EntrosStepUpRequiredFrame(
+                            session_id=self._session_id,
+                            function_name=fn_name,
+                            tool_call_id=tool_call_id,
+                            reason=RefusalCode.REQUEST_DIGEST_MISMATCH.value,
+                            policy_id=self._policy.policy_id,
+                        ),
+                        direction,
+                    )
+                    return
 
             await self.push_frame(frame, direction)
             return

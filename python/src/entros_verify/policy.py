@@ -944,17 +944,16 @@ def _run_dpop_precheck(
     return res.ok, res
 
 
-def _finalize_post_precheck_checks(
+def _recheck_post_precheck_freshness(
     *,
     permit: AgentPermitV2,
     policy: PolicyV2,
     voice_verdict: VoiceLivenessVerdict | None,
     dpop: DpopVerificationInput | None,
     dpop_res: DpopVerificationResult | None,
-    dpop_jti_store: DpopJtiStore | None,
     now_seconds: int | Callable[[], int] | None,
 ) -> tuple[int, VerificationResult | None]:
-    """Resample clock after async/sync JWKS work, recheck expiry/age, and consume DPoP jti."""
+    """Resample clock after async/sync JWKS work and recheck permit, voice, and DPoP expiry."""
     post_now = _read_now_seconds(now_seconds)
     if post_now is None:
         return 0, _deny(
@@ -1001,37 +1000,133 @@ def _finalize_post_precheck_checks(
                 permit=permit,
                 voice_verdict=voice_verdict,
             )
-    if dpop is not None and dpop_res is not None and dpop_res.ok:
-        if dpop_res.iat is not None and post_now - dpop_res.iat > dpop.max_age_seconds:
-            return post_now, _deny(
-                RefusalCode.DPOP_PROOF_INVALID,
-                evaluated_at=post_now,
-                detail="DPoP proof became stale before nonce consumption",
-                permit=permit,
-                voice_verdict=voice_verdict,
-            )
-        if dpop_jti_store is not None and dpop_res.jti is not None and dpop_res.iat is not None:
-            try:
-                dpop_fresh = dpop_jti_store.consume(
-                    dpop_res.jti,
-                    dpop_res.iat + dpop.max_age_seconds + MAX_CLOCK_SKEW_SECONDS,
-                    post_now,
-                )
-            except Exception as exc:
-                return post_now, _unavailable(
-                    evaluated_at=post_now,
-                    detail=f"DPoP replay store backend error: {type(exc).__name__}",
-                    permit=permit,
-                )
-            if not dpop_fresh:
-                return post_now, _deny(
-                    RefusalCode.DPOP_PROOF_INVALID,
-                    evaluated_at=post_now,
-                    detail="DPoP jti replay detected",
-                    permit=permit,
-                    voice_verdict=voice_verdict,
-                )
+    if (
+        dpop is not None
+        and dpop_res is not None
+        and dpop_res.ok
+        and dpop_res.iat is not None
+        and post_now - dpop_res.iat > dpop.max_age_seconds
+    ):
+        return post_now, _deny(
+            RefusalCode.DPOP_PROOF_INVALID,
+            evaluated_at=post_now,
+            detail="DPoP proof became stale before nonce consumption",
+            permit=permit,
+            voice_verdict=voice_verdict,
+        )
     return post_now, None
+
+
+def _evaluate_dpop_consume_outcome(
+    dpop_fresh: object,
+    *,
+    permit: AgentPermitV2,
+    voice_verdict: VoiceLivenessVerdict | None,
+    post_now: int,
+) -> VerificationResult | None:
+    if type(dpop_fresh) is not bool:
+        return _unavailable(
+            evaluated_at=post_now,
+            detail="DPoP replay store returned a non-boolean result",
+            permit=permit,
+        )
+    if not dpop_fresh:
+        return _deny(
+            RefusalCode.DPOP_PROOF_INVALID,
+            evaluated_at=post_now,
+            detail="DPoP jti replay detected",
+            permit=permit,
+            voice_verdict=voice_verdict,
+        )
+    return None
+
+
+def _consume_dpop_jti_sync(
+    *,
+    permit: AgentPermitV2,
+    voice_verdict: VoiceLivenessVerdict | None,
+    dpop: DpopVerificationInput | None,
+    dpop_res: DpopVerificationResult | None,
+    dpop_jti_store: DpopJtiStore | None,
+    post_now: int,
+) -> VerificationResult | None:
+    if (
+        dpop is None
+        or dpop_res is None
+        or not dpop_res.ok
+        or dpop_jti_store is None
+        or dpop_res.jti is None
+        or dpop_res.iat is None
+    ):
+        return None
+    try:
+        dpop_fresh = dpop_jti_store.consume(
+            dpop_res.jti,
+            dpop_res.iat + dpop.max_age_seconds + MAX_CLOCK_SKEW_SECONDS,
+            post_now,
+        )
+    except Exception as exc:
+        return _unavailable(
+            evaluated_at=post_now,
+            detail=f"DPoP replay store backend error: {type(exc).__name__}",
+            permit=permit,
+        )
+    if inspect.isawaitable(dpop_fresh):
+        close = getattr(dpop_fresh, "close", None)
+        if callable(close):
+            close()
+        return _unavailable(
+            evaluated_at=post_now,
+            detail="Async DPoP replay store requires verify_agent_permit_v2_async",
+            permit=permit,
+        )
+    return _evaluate_dpop_consume_outcome(
+        dpop_fresh,
+        permit=permit,
+        voice_verdict=voice_verdict,
+        post_now=post_now,
+    )
+
+
+async def _consume_dpop_jti_async(
+    *,
+    permit: AgentPermitV2,
+    voice_verdict: VoiceLivenessVerdict | None,
+    dpop: DpopVerificationInput | None,
+    dpop_res: DpopVerificationResult | None,
+    dpop_jti_store: DpopJtiStore | None,
+    post_now: int,
+) -> VerificationResult | None:
+    if (
+        dpop is None
+        or dpop_res is None
+        or not dpop_res.ok
+        or dpop_jti_store is None
+        or dpop_res.jti is None
+        or dpop_res.iat is None
+    ):
+        return None
+    try:
+        maybe_fresh = dpop_jti_store.consume(
+            dpop_res.jti,
+            dpop_res.iat + dpop.max_age_seconds + MAX_CLOCK_SKEW_SECONDS,
+            post_now,
+        )
+        dpop_fresh: object = (
+            await maybe_fresh if inspect.isawaitable(maybe_fresh) else maybe_fresh
+        )
+    except Exception as exc:
+        return _unavailable(
+            evaluated_at=post_now,
+            detail=f"DPoP replay store backend error: {type(exc).__name__}",
+            permit=permit,
+        )
+    return _evaluate_dpop_consume_outcome(
+        dpop_fresh,
+        permit=permit,
+        voice_verdict=voice_verdict,
+        post_now=post_now,
+    )
 
 
 def _run_webauthn_and_dpop_prechecks(
@@ -1047,11 +1142,19 @@ def _run_webauthn_and_dpop_prechecks(
     """Run Steps 25..27 strictly before Step 28 SCITT."""
     webauthn_res: WebAuthnVerificationResult | None = None
     if webauthn_assertion is not None:
+        effective_exp = (
+            webauthn_assertion.challenge_exp
+            if webauthn_assertion.challenge_exp is not None
+            else permit.exp
+        )
         webauthn_res = verify_webauthn_assertion(
             webauthn_assertion,
             jti=permit.jti,
             request_digest=permit.request_digest,
             expected_assertion_digest=permit.webauthn_assertion_digest,
+            aud=permit.aud,
+            policy_id=permit.policy_id,
+            challenge_exp=effective_exp,
         )
     webauthn_digest, webauthn_err = _evaluate_webauthn_steps(
         permit=permit,
@@ -1101,6 +1204,7 @@ def verify_agent_permit_v2(
     dpop_jti_store: DpopJtiStore | None = None,
     nonce_store: PermitNonceStoreV2 | None = None,
     require_registered_nonce: bool = False,
+    allow_replay_without_nonce_store: bool = False,
 ) -> VerificationResult:
     """Synchronously verify an AgentPermit v2 compact JWS in strict 31-step order."""
     now = _read_now_seconds(now_seconds)
@@ -1240,7 +1344,11 @@ def verify_agent_permit_v2(
             scitt_res = verify_scitt_receipt(
                 permit.scitt_receipt,
                 jwks=s_source,
+                expected_jti=permit.jti,
                 expected_decision="allow",
+                expected_request_digest=permit.request_digest,
+                expected_policy_id=permit.policy_id,
+                expected_aud=permit.aud,
             )
         except JwksUnavailableError as exc:
             return _unavailable(evaluated_at=now, detail=str(exc), permit=permit)
@@ -1275,17 +1383,37 @@ def verify_agent_permit_v2(
         evaluated_at=now,
     )
 
-    post_now, post_err = _finalize_post_precheck_checks(
+    post_now, post_err = _recheck_post_precheck_freshness(
         permit=permit,
         policy=policy,
         voice_verdict=voice_verdict,
         dpop=dpop,
         dpop_res=dpop_res,
-        dpop_jti_store=dpop_jti_store,
         now_seconds=now_seconds,
     )
     if post_err is not None:
         return post_err
+
+    if nonce_store is None and not allow_replay_without_nonce_store:
+        return _unavailable(
+            evaluated_at=post_now,
+            detail=(
+                "PermitNonceStoreV2 is required for single-use verification; "
+                "pass nonce_store or use inspect_agent_permit_v2 for non-mutating inspection"
+            ),
+            permit=permit,
+        )
+
+    dpop_consume_err = _consume_dpop_jti_sync(
+        permit=permit,
+        voice_verdict=voice_verdict,
+        dpop=dpop,
+        dpop_res=dpop_res,
+        dpop_jti_store=dpop_jti_store,
+        post_now=post_now,
+    )
+    if dpop_consume_err is not None:
+        return dpop_consume_err
 
     # Steps 29 to 30: Strictly post-precheck atomic jti consumption.
     if nonce_store is not None:
@@ -1300,6 +1428,9 @@ def verify_agent_permit_v2(
                 policy_id=permit.policy_id,
             )
             if inspect.isawaitable(outcome):
+                close = getattr(outcome, "close", None)
+                if callable(close):
+                    close()
                 raise NonceStoreError(
                     "async_store",
                     "Async PermitNonceStoreV2 requires verify_agent_permit_v2_async",
@@ -1335,6 +1466,7 @@ async def verify_agent_permit_v2_async(
     dpop_jti_store: DpopJtiStore | None = None,
     nonce_store: PermitNonceStoreV2 | None = None,
     require_registered_nonce: bool = False,
+    allow_replay_without_nonce_store: bool = False,
 ) -> VerificationResult:
     """Asynchronously verify an AgentPermit v2 compact JWS in strict 31-step order."""
     now = _read_now_seconds(now_seconds)
@@ -1470,7 +1602,11 @@ async def verify_agent_permit_v2_async(
             scitt_res = await verify_scitt_receipt_async(
                 permit.scitt_receipt,
                 jwks=s_source,
+                expected_jti=permit.jti,
                 expected_decision="allow",
+                expected_request_digest=permit.request_digest,
+                expected_policy_id=permit.policy_id,
+                expected_aud=permit.aud,
             )
         except JwksUnavailableError as exc:
             return _unavailable(evaluated_at=now, detail=str(exc), permit=permit)
@@ -1506,17 +1642,37 @@ async def verify_agent_permit_v2_async(
     )
 
     # Resample clock after async JWKS fetches before DPoP/nonce consumption.
-    post_now, post_err = _finalize_post_precheck_checks(
+    post_now, post_err = _recheck_post_precheck_freshness(
         permit=permit,
         policy=policy,
         voice_verdict=voice_verdict,
         dpop=dpop,
         dpop_res=dpop_res,
-        dpop_jti_store=dpop_jti_store,
         now_seconds=now_seconds,
     )
     if post_err is not None:
         return post_err
+
+    if nonce_store is None and not allow_replay_without_nonce_store:
+        return _unavailable(
+            evaluated_at=post_now,
+            detail=(
+                "PermitNonceStoreV2 is required for single-use verification; "
+                "pass nonce_store or use inspect_agent_permit_v2_async for non-mutating inspection"
+            ),
+            permit=permit,
+        )
+
+    dpop_consume_err = await _consume_dpop_jti_async(
+        permit=permit,
+        voice_verdict=voice_verdict,
+        dpop=dpop,
+        dpop_res=dpop_res,
+        dpop_jti_store=dpop_jti_store,
+        post_now=post_now,
+    )
+    if dpop_consume_err is not None:
+        return dpop_consume_err
 
     if nonce_store is not None:
         try:
@@ -1545,3 +1701,84 @@ async def verify_agent_permit_v2_async(
         return _apply_nonce_outcome(outcome, precheck=precheck, evaluated_at=post_now)
 
     return precheck.model_copy(update={"evaluated_at": post_now}) if post_now != now else precheck
+
+
+def inspect_agent_permit_v2(
+    permit_jws: str,
+    *,
+    policy: PolicyV2,
+    expected_audience: str,
+    jwks: JwksKeySource | Mapping[str, object],
+    action: CanonicalAction | Mapping[str, object] | None = None,
+    expected_request_digest: str | None = None,
+    expected_session_id: str | None = None,
+    now_seconds: int | Callable[[], int] | None = None,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    webauthn_assertion: WebAuthnAssertionInput | None = None,
+    dpop: DpopVerificationInput | None = None,
+) -> VerificationResult:
+    """Inspect an AgentPermit v2 synchronously without consuming a single-use nonce.
+
+    Use this strictly for read-only diagnostics or pre-flight checks. Never execute a
+    privileged action based on inspection alone; call verify_agent_permit_v2 with a
+    shared PermitNonceStoreV2 to enforce single-use settlement.
+    """
+    return verify_agent_permit_v2(
+        permit_jws,
+        policy=policy,
+        expected_audience=expected_audience,
+        jwks=jwks,
+        action=action,
+        expected_request_digest=expected_request_digest,
+        expected_session_id=expected_session_id,
+        now_seconds=now_seconds,
+        voice_jwks=voice_jwks,
+        scitt_jwks=scitt_jwks,
+        revoked_kids=revoked_kids,
+        webauthn_assertion=webauthn_assertion,
+        dpop=dpop,
+        dpop_jti_store=None,
+        nonce_store=None,
+        require_registered_nonce=False,
+        allow_replay_without_nonce_store=True,
+    )
+
+
+async def inspect_agent_permit_v2_async(
+    permit_jws: str,
+    *,
+    policy: PolicyV2,
+    expected_audience: str,
+    jwks: JwksKeySource | Mapping[str, object],
+    action: CanonicalAction | Mapping[str, object] | None = None,
+    expected_request_digest: str | None = None,
+    expected_session_id: str | None = None,
+    now_seconds: int | Callable[[], int] | None = None,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    webauthn_assertion: WebAuthnAssertionInput | None = None,
+    dpop: DpopVerificationInput | None = None,
+) -> VerificationResult:
+    """Inspect an AgentPermit v2 asynchronously without consuming a single-use nonce."""
+    return await verify_agent_permit_v2_async(
+        permit_jws,
+        policy=policy,
+        expected_audience=expected_audience,
+        jwks=jwks,
+        action=action,
+        expected_request_digest=expected_request_digest,
+        expected_session_id=expected_session_id,
+        now_seconds=now_seconds,
+        voice_jwks=voice_jwks,
+        scitt_jwks=scitt_jwks,
+        revoked_kids=revoked_kids,
+        webauthn_assertion=webauthn_assertion,
+        dpop=dpop,
+        dpop_jti_store=None,
+        nonce_store=None,
+        require_registered_nonce=False,
+        allow_replay_without_nonce_store=True,
+    )

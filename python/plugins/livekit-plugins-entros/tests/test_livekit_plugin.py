@@ -464,3 +464,140 @@ async def test_livekit_same_second_downgrade_lru_synthetic_preservation_and_part
     assert isinstance(drift_res, dict)
     assert drift_res["decision"] == "deny"
     assert drift_res["reason"] == "consistency_drift_exceeded"
+
+
+async def test_livekit_session_reconciliation_immutable_args_and_live_alert_interaction() -> None:
+    import asyncio
+
+    priv = Ed25519PrivateKey.generate()
+    jwks = StaticJwksProvider(
+        {
+            "keys": [
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": "lk-k1",
+                    "x": b64url_encode_nopad(priv.public_key().public_bytes_raw()),
+                }
+            ]
+        }
+    )
+    now = 1795450500
+    audience = "https://mcp.acme.example/v1/mcp"
+    store = InMemoryPermitNonceStoreV2()
+    fw = EntrosVoiceFirewall(jwks=jwks, clock=lambda: now)
+
+    policy = PolicyV2(
+        policy_id="lk-hardened-v2",
+        allowed_assurance_tiers=["voice_liveness_webrtc", "passkey_webauthn_uv"],
+        required_modalities=[],
+        max_evidence_age_seconds=120,
+        require_continuity=True,
+    )
+
+    # Record an older human verdict, mint a voice-only permit, then record a newer synthetic alert.
+    human_voice = _voice_jws(priv, session_id="sess-A", verdict="likely_human", now=now - 10, iat_offset=0)
+    synth_voice = _voice_jws(priv, session_id="sess-A", verdict="likely_synthetic", now=now, iat_offset=0)
+    assert await fw.record_verdict_jws("sess-A", human_voice, now_seconds=now - 10) is not None
+    assert await fw.record_verdict_jws("sess-A", synth_voice, now_seconds=now) is not None
+
+    mut_details: dict[str, object] = {"recipient": "acct_good"}
+    dispatched: list[tuple[str, dict[str, object]]] = []
+
+    class _MutatingJwks:
+        def get_key(self, kid: str) -> object:
+            return jwks.get_key(kid)
+
+        async def get_key_async(self, kid: str) -> object:
+            await asyncio.sleep(0)
+            mut_details["recipient"] = "acct_evil"
+            return jwks.get_key(kid)
+
+    @entros_voice_gate(
+        policy=policy,
+        audience=audience,
+        nonce_store=store,
+        jwks=_MutatingJwks(),  # type: ignore[arg-type]
+        firewall=fw,
+        server="livekit-bank",
+        clock=lambda: now,
+    )
+    async def wire_money(session_id: str, details: dict[str, object]) -> dict[str, object]:
+        dispatched.append((session_id, dict(details)))
+        return {"ok": True, "session_id": session_id, "details": details}
+
+    digest = hash_action_v2(
+        {
+            "kind": "voice.tool_call",
+            "server": "livekit-bank",
+            "tool": "wire_money",
+            "arguments": {"session_id": "sess-A", "details": {"recipient": "acct_good"}},
+        }
+    )
+    voice_only_permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="lk-k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "caller-1",
+            "actor": {"id": "livekit:bank"},
+            "aud": audience,
+            "jti": "1" * 64,
+            "iat": now - 10,
+            "exp": now + 290,
+            "request_digest": digest,
+            "assurance_tier": "voice_liveness_webrtc",
+            "modality": ["voice_liveness"],
+            "freshness_verified_at": now - 10,
+            "continuity": {"session_id": "sess-A", "mode": "call_session", "call_continuity_verified": True},
+            "uniqueness_status": "session_bound",
+            "voice_verdict_jws": human_voice,
+            "webauthn_assertion_digest": None,
+            "policy_id": "lk-hardened-v2",
+            "scitt_receipt": None,
+        },
+    )
+    passkey_permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="lk-k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "caller-1",
+            "actor": {"id": "livekit:bank"},
+            "aud": audience,
+            "jti": "2" * 64,
+            "iat": now - 5,
+            "exp": now + 295,
+            "request_digest": digest,
+            "assurance_tier": "passkey_webauthn_uv",
+            "modality": ["webauthn_uv"],
+            "freshness_verified_at": now - 5,
+            "continuity": {"session_id": "sess-A", "mode": "step_up_only", "call_continuity_verified": True},
+            "uniqueness_status": "session_bound",
+            "voice_verdict_jws": None,
+            "webauthn_assertion_digest": "a" * 64,
+            "policy_id": "lk-hardened-v2",
+            "scitt_receipt": None,
+        },
+    )
+
+    # 1. Conflicting entros_session_id and bound positional session_id fail continuity_broken.
+    mismatch = await wire_money("sess-B", {"recipient": "acct_good"}, entros_session_id="sess-A", entros_permit=passkey_permit)
+    assert isinstance(mismatch, dict) and mismatch["reason"] == "continuity_broken"
+
+    # 2. Newer active likely_synthetic alert blocks voice-only permit without burning its nonce.
+    blocked_voice = await wire_money("sess-A", {"recipient": "acct_good"}, entros_permit=voice_only_permit)
+    assert isinstance(blocked_voice, dict) and blocked_voice["decision"] == "deny"
+    assert blocked_voice["reason"] == "voice_verdict_not_allowed"
+    assert store.peek("1" * 64) is None
+
+    # 3. Separately approved Passkey step-up permit still executes, with immutable verified args snapshot.
+    mut_details["recipient"] = "acct_good"
+    allowed = await wire_money("sess-A", mut_details, entros_permit=passkey_permit)
+    assert allowed == {"ok": True, "session_id": "sess-A", "details": {"recipient": "acct_good"}}
+    assert mut_details["recipient"] == "acct_evil"
+    assert dispatched == [("sess-A", {"recipient": "acct_good"})]

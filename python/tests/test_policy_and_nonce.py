@@ -534,6 +534,7 @@ async def test_policy_v2_parity_fixes_and_nonce_policy_binding() -> None:
         jwks=jwks,
         action=action,
         now_seconds=now,
+        nonce_store=InMemoryPermitNonceStoreV2(),
     )
     # Proves: (a) Actor.act plain JSON object accepted, (b) wideband_clean + no hidden voice floors,
     # (c) unrequired malformed scitt_receipt ignored cleanly.
@@ -825,6 +826,7 @@ async def test_precheck_step28_ordering_callable_clock_voice_recheck_and_dpop_jt
         now_seconds=now,
         dpop=dpop_input,
         dpop_jti_store=dpop_store,
+        nonce_store=InMemoryPermitNonceStoreV2(),
     )
     assert ok_first.ok
 
@@ -938,3 +940,362 @@ async def test_precheck_step28_ordering_callable_clock_voice_recheck_and_dpop_jt
     )
     assert not voice_exp.ok and voice_exp.reason == RefusalCode.VOICE_VERDICT_INVALID
     assert voice_store.peek("8" * 64) is None
+
+
+async def test_dpop_async_store_strict_handling_and_inspection_boundary() -> None:
+    import json
+
+    from entros_verify import (
+        compute_access_token_hash,
+        compute_jwk_thumbprint,
+        inspect_agent_permit_v2,
+        inspect_agent_permit_v2_async,
+        verify_dpop_proof,
+    )
+    from entros_verify._testing import b64url_encode_nopad, create_scitt_receipt
+    from entros_verify.models import ScittDecisionPayload
+
+    priv, jwks = _make_issuer()
+    dpop_priv = Ed25519PrivateKey.generate()
+    dpop_jwk = {
+        "kty": "OKP",
+        "crv": "Ed25519",
+        "x": b64url_encode_nopad(dpop_priv.public_key().public_bytes_raw()),
+    }
+    jkt = compute_jwk_thumbprint(dpop_jwk)
+    action = _base_action()
+    digest = hash_action_v2(action)
+    now = 1795450600
+    audience = "https://mcp.acme.example/v1/mcp"
+
+    permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "usr-dpop",
+            "actor": {"id": "spiffe://acme/agent", "key_jkt": jkt},
+            "aud": audience,
+            "jti": "c" * 64,
+            "iat": now - 5,
+            "exp": now + 295,
+            "request_digest": digest,
+            "assurance_tier": "passkey_webauthn_uv",
+            "modality": ["webauthn_uv"],
+            "freshness_verified_at": now - 5,
+            "continuity": {"session_id": "s-dpop", "mode": "step_up_only"},
+            "uniqueness_status": "unmeasured",
+            "voice_verdict_jws": None,
+            "webauthn_assertion_digest": "a" * 64,
+            "policy_id": "dpop-async-pol",
+            "scitt_receipt": None,
+            "cnf": {"jkt": jkt},
+        },
+    )
+    policy = PolicyV2(
+        policy_id="dpop-async-pol",
+        allowed_assurance_tiers=["passkey_webauthn_uv"],
+        required_modalities=["webauthn_uv"],
+        max_evidence_age_seconds=120,
+        require_dpop=True,
+    )
+
+    dpop_hdr = b64url_encode_nopad(
+        json.dumps({"typ": "dpop+jwt", "alg": "EdDSA", "jwk": dpop_jwk}, separators=(",", ":")).encode()
+    )
+    dpop_pay = b64url_encode_nopad(
+        json.dumps(
+            {
+                "jti": "dpop-async-jti-1",
+                "htm": "POST",
+                "htu": audience,
+                "iat": now,
+                "ath": compute_access_token_hash(permit),
+            },
+            separators=(",", ":"),
+        ).encode()
+    )
+    dpop_sig = b64url_encode_nopad(dpop_priv.sign(f"{dpop_hdr}.{dpop_pay}".encode("ascii")))
+    dpop_input = DpopVerificationInput(
+        proof_jwt=f"{dpop_hdr}.{dpop_pay}.{dpop_sig}",
+        htm="POST",
+        htu=audience,
+    )
+
+    class _AsyncDpopStore:
+        def __init__(self) -> None:
+            self.seen: set[str] = set()
+
+        async def consume(self, jti: str, expires_at: int, now_seconds: int) -> bool:
+            if jti in self.seen:
+                return False
+            self.seen.add(jti)
+            return True
+
+    async_dpop_store = _AsyncDpopStore()
+
+    # Synchronous verifiers fail closed when given an async DPoP jti store.
+    sync_dpop_res = verify_dpop_proof(
+        proof_jwt=dpop_input.proof_jwt,
+        expected_jkt=jkt,
+        expected_htm="POST",
+        expected_htu=audience,
+        permit_jws=permit,
+        now_seconds=now,
+        jti_store=async_dpop_store,
+    )
+    assert not sync_dpop_res.ok
+
+    sync_permit_res = verify_agent_permit_v2(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+        dpop_jti_store=async_dpop_store,
+        nonce_store=InMemoryPermitNonceStoreV2(),
+    )
+    assert not sync_permit_res.ok
+    assert sync_permit_res.decision == "unavailable"
+    assert sync_permit_res.reason == RefusalCode.STATE_UNAVAILABLE
+    assert not async_dpop_store.seen
+
+    # Missing nonce_store fails closed on verify_agent_permit_v2*, while inspect_* succeeds without mutation.
+    missing_store = await verify_agent_permit_v2_async(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+        dpop_jti_store=async_dpop_store,
+    )
+    assert not missing_store.ok
+    assert missing_store.decision == "unavailable"
+    assert missing_store.reason == RefusalCode.STATE_UNAVAILABLE
+    assert not async_dpop_store.seen
+
+    inspected_sync = inspect_agent_permit_v2(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+    )
+    assert inspected_sync.ok and inspected_sync.decision == "allow"
+    inspected_async = await inspect_agent_permit_v2_async(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+    )
+    assert inspected_async.ok and inspected_async.decision == "allow"
+
+    # Async verifier awaits async DPoP store and blocks replay on second attempt.
+    allow_once = await verify_agent_permit_v2_async(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+        dpop_jti_store=async_dpop_store,
+        nonce_store=InMemoryPermitNonceStoreV2(),
+    )
+    assert allow_once.ok
+
+    replay_dpop = await verify_agent_permit_v2_async(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+        dpop_jti_store=async_dpop_store,
+        nonce_store=InMemoryPermitNonceStoreV2(),
+    )
+    assert not replay_dpop.ok
+    assert replay_dpop.reason == RefusalCode.DPOP_PROOF_INVALID
+
+    # Non-boolean return value from DPoP store fails closed as state_unavailable.
+    class _BadReturnDpopStore:
+        async def consume(self, jti: str, expires_at: int, now_seconds: int) -> bool:
+            return "truthy-non-bool"  # type: ignore[return-value]
+
+    bad_dpop_res = await verify_agent_permit_v2_async(
+        permit,
+        policy=policy,
+        expected_audience=audience,
+        jwks=jwks,
+        action=action,
+        now_seconds=now,
+        dpop=dpop_input,
+        dpop_jti_store=_BadReturnDpopStore(),
+        nonce_store=InMemoryPermitNonceStoreV2(),
+    )
+    assert not bad_dpop_res.ok
+    assert bad_dpop_res.decision == "unavailable"
+    assert bad_dpop_res.reason == RefusalCode.STATE_UNAVAILABLE
+
+    # Nonce store checks binding fields before consumed/expired and rejects missing bindings.
+    strict_store = InMemoryPermitNonceStoreV2()
+    strict_store.register(
+        jti="d" * 64,
+        created_at=now - 10,
+        expires_at=now + 60,
+        request_digest=digest,
+        aud=audience,
+        policy_id="p-bind",
+    )
+    assert strict_store.consume_once(
+        jti="d" * 64,
+        now_seconds=now,
+        expires_at=now + 60,
+        request_digest=None,
+        aud=audience,
+        policy_id="p-bind",
+    ).status == "not_found"
+    assert strict_store.consume_once(
+        jti="d" * 64,
+        now_seconds=now + 100,
+        expires_at=now + 60,
+        request_digest="f" * 64,
+        aud=audience,
+        policy_id="p-bind",
+    ).status == "not_found"
+
+    # SCITT statement bindings validate before fetching scitt_jwks.
+    scitt_fetches = [0]
+
+    class _CountingScittJwks:
+        def get_key(self, kid: str) -> KeyLookupResult:
+            scitt_fetches[0] += 1
+            raise JwksUnavailableError("should not fetch scitt_jwks for mismatched receipt")
+
+        async def get_key_async(self, kid: str) -> KeyLookupResult:
+            scitt_fetches[0] += 1
+            raise JwksUnavailableError("should not fetch scitt_jwks for mismatched receipt")
+
+    mismatched_receipt = create_scitt_receipt(
+        private_key=priv,
+        kid="k1",
+        payload=ScittDecisionPayload(
+            schema="entros-scitt-permit-v2",
+            jti="e" * 64,
+            request_digest=digest,
+            policy_id="other-policy",
+            aud=audience,
+            decision="allow",
+            reason="ok",
+            assurance_tier="passkey_webauthn_uv",
+            modality=["webauthn_uv"],
+            freshness_verified_at=now - 5,
+            evaluated_at=now,
+            model_version=None,
+            retention="memory_only",
+        ),
+    )
+    scitt_permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "usr-scitt",
+            "actor": {"id": "spiffe://acme/agent"},
+            "aud": audience,
+            "jti": "e" * 64,
+            "iat": now - 5,
+            "exp": now + 295,
+            "request_digest": digest,
+            "assurance_tier": "passkey_webauthn_uv",
+            "modality": ["webauthn_uv"],
+            "freshness_verified_at": now - 5,
+            "continuity": {"session_id": "s-scitt", "mode": "step_up_only"},
+            "uniqueness_status": "unmeasured",
+            "voice_verdict_jws": None,
+            "webauthn_assertion_digest": "a" * 64,
+            "policy_id": "scitt-bind-pol",
+            "scitt_receipt": mismatched_receipt,
+        },
+    )
+    scitt_res = await verify_agent_permit_v2_async(
+        scitt_permit,
+        policy=PolicyV2(
+            policy_id="scitt-bind-pol",
+            allowed_assurance_tiers=["passkey_webauthn_uv"],
+            required_modalities=["webauthn_uv"],
+            max_evidence_age_seconds=120,
+            require_scitt_receipt=True,
+        ),
+        expected_audience=audience,
+        jwks=jwks,
+        scitt_jwks=_CountingScittJwks(),
+        action=action,
+        now_seconds=now,
+        nonce_store=InMemoryPermitNonceStoreV2(),
+    )
+    assert not scitt_res.ok and scitt_res.reason == RefusalCode.SCITT_RECEIPT_INVALID
+    assert scitt_fetches[0] == 0
+
+    # Empty optional strings and non-ASCII actor.id fail permit schema validation.
+    for bad_patch in (
+        {"actor": {"id": "spiffe://acme/agent", "client_id": ""}},
+        {"actor": {"id": "spiffe://acme/agent", "key_jkt": ""}},
+        {"actor": {"id": "agent-café"}},
+        {"txn": ""},
+        {"voice_verdict_jws": ""},
+        {"scitt_receipt": ""},
+    ):
+        base_claims: dict[str, object] = {
+            "iss": "https://api.entros.io",
+            "sub": "usr-1",
+            "actor": {"id": "spiffe://acme/agent"},
+            "aud": audience,
+            "jti": "f" * 64,
+            "iat": now - 5,
+            "exp": now + 295,
+            "request_digest": digest,
+            "assurance_tier": "passkey_webauthn_uv",
+            "modality": ["webauthn_uv"],
+            "freshness_verified_at": now - 5,
+            "continuity": {"session_id": "s1", "mode": "step_up_only"},
+            "uniqueness_status": "unmeasured",
+            "voice_verdict_jws": None,
+            "webauthn_assertion_digest": "a" * 64,
+            "policy_id": "schema-pol",
+            "scitt_receipt": None,
+        }
+        base_claims.update(bad_patch)
+        bad_jws = sign_eddsa_compact_jws(
+            private_key=priv,
+            kid="k1",
+            typ=AGENT_PERMIT_TYP,
+            payload=base_claims,
+        )
+        res_bad = verify_agent_permit_v2(
+            bad_jws,
+            policy=PolicyV2(
+                policy_id="schema-pol",
+                allowed_assurance_tiers=["passkey_webauthn_uv"],
+                required_modalities=["webauthn_uv"],
+                max_evidence_age_seconds=120,
+            ),
+            expected_audience=audience,
+            jwks=jwks,
+            action=action,
+            now_seconds=now,
+            nonce_store=InMemoryPermitNonceStoreV2(),
+        )
+        assert not res_bad.ok and res_bad.reason == RefusalCode.INVALID_PERMIT
