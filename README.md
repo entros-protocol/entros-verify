@@ -44,7 +44,7 @@ npm ci
 npm run build
 ```
 
-Offline SDK verification, unit tests, and cross-language parity vectors run directly from this repository. The runnable [local examples](examples/starters/README.md) require a sibling Firewall API build from `entros-validation` (access via Entros).
+Offline SDK verification, unit tests, cross-language parity vectors, and the standalone Passkey approval preview run directly from this repository with Node.js 24 (`node examples/starters/mcp-passkey-consent-server/server.mjs --standalone`, or automatic standalone fallback). The two local audio [examples](examples/starters/README.md) require a sibling Firewall API build from `entros-validation` (access via Entros).
 For Python installation from this checkout, follow the [Python source guide](python/README.md).
 
 ## Migrate a devnet integration to 1.0
@@ -133,7 +133,7 @@ All non-mutating cryptographic, expiry, digest, policy, voice, WebAuthn, DPoP, a
 import { createStatelessMcpApprovalGate } from "@entros/verify/mcp";
 
 // Provide a shared atomic PermitNonceStoreV2 (Redis SET NX EX or SQL unique insert)
-// across all replicas. Omitting nonceStore falls back to single-process InMemoryPermitNonceStoreV2.
+// across all replicas. nonceStore is required on enforcement gates.
 const gate = createStatelessMcpApprovalGate({
   audience: "https://mcp.acme-bank.example/v1/mcp",
   policy,
@@ -168,7 +168,7 @@ const verification = await gate.verifyInputResponse({
 });
 ```
 
-All replicas must share `stateSecret` to verify `requestState` and share one atomic `PermitNonceStoreV2` (`nonceStore`) to enforce single-use `jti` consumption across horizontal instances. Omitting `nonceStore` creates a process-local `InMemoryPermitNonceStoreV2`, which is suitable for single-process local development and tests only.
+All replicas must share `stateSecret` to verify `requestState` and share one atomic `PermitNonceStoreV2` (`nonceStore`) to enforce single-use `jti` consumption across horizontal instances. `nonceStore` is required on `createStatelessMcpApprovalGate`; pass `InMemoryPermitNonceStoreV2` explicitly only for single-process local development and tests.
 
 For `MCP 2025-11-25` clients, use `createUrlElicitationChallenge` (`SEP-1036`, `mode: "url"`) and `formatInsufficientScopeHeader` (`HTTP 403` scope-union). For Vercel AI SDK tools, use `createVercelToolApprovalGate` targeting `toolApproval: "user-approval"` with a shared `nonceStore` in multi-replica deployments.
 
