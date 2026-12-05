@@ -1,6 +1,6 @@
 # entros-verify (Python SDK)
 
-Pure-MIT Python SDK for verifying Entros `VoiceLivenessVerdict` JWS tokens, `Entros-Agent-Permit-v2` single-use action permits, `Policy v2` contracts, zero-CBOR WebAuthn P-256 assertions, RFC 9449 DPoP proofs, and IETF SCITT (`RFC 9943`) `COSE_Sign1` receipts.
+MIT-licensed Python SDK for verifying Entros `VoiceLivenessVerdict` JWS tokens, `Entros-Agent-Permit-v2` single-use action permits, `Policy v2` contracts, zero-CBOR WebAuthn P-256 assertions, RFC 9449 DPoP proofs, and IETF SCITT (`RFC 9943`) `COSE_Sign1` receipts.
 
 ## Scope
 
@@ -11,7 +11,7 @@ Hardware provenance requires a separate attestation policy.
 
 ## Install from source
 
-This SDK and its adapters are in development on `develop`. Use Python 3.11 or newer.
+This SDK and its adapters are unpublished developer-preview source in this repository. Use Python 3.11 or newer.
 Run this command from the repository root.
 
 ```bash
@@ -50,6 +50,8 @@ policy = PolicyV2(
     max_permit_lifetime_seconds=300,
 )
 
+# Single-process store for local tests. Replace with a shared Redis or SQL
+# PermitNonceStoreV2 implementation across multi-worker deployments.
 nonce_store = InMemoryPermitNonceStoreV2()
 result = verify_agent_permit_v2(
     permit_jws,
@@ -67,11 +69,16 @@ result = verify_agent_permit_v2(
 assert result.ok and result.decision == "allow"
 ```
 
+Always pass `nonce_store` on enforcement calls. `InMemoryPermitNonceStoreV2` enforces single-use consumption within one process only. Multi-worker services must pass a shared atomic `PermitNonceStoreV2` and share `request_state_secret` across workers when using MCP MRTR.
+
 ## Development checks
 
+Run these commands from the `python/` directory.
+
 ```bash
+cd python
 pytest -v
-mypy --strict src
+mypy --strict src plugins/livekit-plugins-entros/src plugins/pipecat-entros/src scripts
 ruff check src plugins scripts tests
 python scripts/check_python_licenses.py
 ```

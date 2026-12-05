@@ -10,8 +10,8 @@ This repository contains MIT-licensed TypeScript and Python SDK source for verif
 | Version | Availability | Intended use |
 | --- | --- | --- |
 | `@entros/verify@0.7.0` | [Published on npm](https://www.npmjs.com/package/@entros/verify/v/0.7.0) | Maintained Solana devnet popup and v1 interfaces |
-| `@entros/verify@1.0.0` | Source on `develop` | Local developer preview for voice evidence and action approvals |
-| `entros-verify` and Python voice adapters | Source on `develop` | Local development from the [Python source](python/README.md) |
+| `@entros/verify@1.0.0` | Repository source (unpublished on npm) | Local developer preview for voice evidence and action approvals |
+| `entros-verify` and Python voice adapters | Repository source (unpublished on PyPI) | Local development from the [Python source](python/README.md) |
 
 Use the package registry for published versions. The [GitHub Releases](https://github.com/entros-protocol/entros-verify/releases) page contains earlier release records.
 The v2 examples require a source build and a compatible development runtime.
@@ -32,17 +32,19 @@ The v2 SDK verifies exact-action permits backed by signed voice evidence or user
 - **Detection scope:** Detection performance depends on the deployed model and codec. A policy can request passkey approval when audio is suspicious or insufficient.
 - **Passkey approval:** The verifier checks the signed presence and user verification flags, expected origin, and challenge bound to the exact action. Hardware provenance requires a separate attestation policy.
 - **Passive browser telemetry:** `@entros/verify/browser-signals` produces additive telemetry tagged `assurance_tier: "passive_browser_risk"` and `standalone_consent: false`. It never satisfies voice or cryptographic Passkey policies.
+- **Single-use replay protection:** `InMemoryPermitNonceStoreV2` and `InMemoryDpopJtiStore` enforce single-use consumption within one process only. Multi-replica deployments need one shared atomic `PermitNonceStoreV2` that retains consumption through the permit lifetime and the supported recovery scenarios. Pass a shared `DpopJtiStore` alongside it when enforcing DPoP.
+- **Signing-key cache window:** `JwksCache` caches verified JWKS documents up to `ttlSeconds` (default `300`, maximum `300`). Pass `revokedKids` or set a shorter `ttlSeconds` when you need faster key revocation.
 
 ## Build the developer preview from source
 
-Use the Node.js version in [`.nvmrc`](.nvmrc). Run these commands in the repository root on `develop`.
+Use the Node.js version in [`.nvmrc`](.nvmrc). Run these commands from the repository root.
 
 ```bash
 npm ci
 npm run build
 ```
 
-Use the [local examples](examples/starters/README.md) for a passkey approval and signed receipt.
+Offline SDK verification, unit tests, and cross-language parity vectors run directly from this repository. The runnable [local examples](examples/starters/README.md) require a sibling Firewall API build from `entros-validation` (access via Entros).
 For Python installation from this checkout, follow the [Python source guide](python/README.md).
 
 ## Migrate a devnet integration to 1.0
@@ -71,6 +73,7 @@ For Python installation from this checkout, follow the [Python source guide](pyt
 ```ts
 import {
   createJwksCache,
+  InMemoryDpopJtiStore,
   InMemoryPermitNonceStoreV2,
   verifyAgentPermitV2,
   type PolicyV2,
@@ -81,7 +84,9 @@ const jwks = createJwksCache({
   ttlSeconds: 300,
   negativeCacheSeconds: 10,
 });
+// Single-process stores for local tests. Replace with shared Redis or SQL stores across replicas.
 const nonceStore = new InMemoryPermitNonceStoreV2();
+const dpopJtiStore = new InMemoryDpopJtiStore();
 
 const policy: PolicyV2 = {
   policy_id: "wire-transfer-high-v2",
@@ -90,7 +95,7 @@ const policy: PolicyV2 = {
   required_modalities: ["webauthn_uv"],
   max_evidence_age_seconds: 120,
   max_permit_lifetime_seconds: 300,
-  require_continuity: true,
+  require_continuity: false,
   require_dpop: true,
   require_scitt_receipt: true,
 };
@@ -106,7 +111,12 @@ const result = await verifyAgentPermitV2({
     arguments: { amount: 250, currency: "USD", recipient: "acct_9942" },
   },
   jwks,
-  dpop: { proof: dpopHeader, htm: "POST", htu: "https://mcp.acme-bank.example/v1/mcp" },
+  dpop: {
+    proof: dpopHeader,
+    htm: "POST",
+    htu: "https://mcp.acme-bank.example/v1/mcp",
+    jtiStore: dpopJtiStore,
+  },
   nonceStore,
 });
 
@@ -115,18 +125,21 @@ if (result.decision !== "allow") {
 }
 ```
 
-All non-mutating cryptographic, expiry, digest, policy, voice, WebAuthn, DPoP, and SCITT checks run before `nonceStore.consume()` is invoked. Failed probes never burn valid pending nonces.
+All non-mutating cryptographic, expiry, digest, policy, voice, WebAuthn, DPoP, and SCITT checks run before `nonceStore.consume()` is invoked. Failed probes never burn valid pending nonces. Always pass `nonceStore` on enforcement calls. Set `require_continuity: true` and pass `expectedSessionId` when a policy requires an active voice call session.
 
 ## Quickstart: MCP `2026-07-28` Stateless MRTR Gate
 
 ```ts
 import { createStatelessMcpApprovalGate } from "@entros/verify/mcp";
 
+// Provide a shared atomic PermitNonceStoreV2 (Redis SET NX EX or SQL unique insert)
+// across all replicas. Omitting nonceStore falls back to single-process InMemoryPermitNonceStoreV2.
 const gate = createStatelessMcpApprovalGate({
   audience: "https://mcp.acme-bank.example/v1/mcp",
   policy,
   jwks,
   stateSecret: process.env.ENTROS_MRTR_SECRET!,
+  nonceStore: sharedNonceStore,
 });
 
 // Round 1: return InputRequiredResult without exposing credentials to the LLM.
@@ -139,15 +152,25 @@ const challenge = await gate.createInputRequiredResult({
   },
 });
 
-// Round 2: any stateless replica verifies requestState HMAC + permit + atomic jti.
+// Round 2: any replica sharing stateSecret and sharedNonceStore verifies
+// requestState HMAC, permit claims, and atomic single-use jti consumption.
+const retryDpop = {
+  proof: retriedDpopHeader,
+  htm: "POST",
+  htu: "https://mcp.acme-bank.example/v1/mcp",
+  jtiStore: sharedDpopStore,
+};
 const verification = await gate.verifyInputResponse({
+  dpop: retryDpop,
   action: retriedAction,
   requestState: retriedRequestState,
   inputResponses: retriedInputResponses,
 });
 ```
 
-For `MCP 2025-11-25` clients, use `createUrlElicitationChallenge` (`SEP-1036`, `mode: "url"`) and `formatInsufficientScopeHeader` (`HTTP 403` scope-union). For Vercel AI SDK tools, use `createVercelToolApprovalGate` targeting `toolApproval: "user-approval"`.
+All replicas must share `stateSecret` to verify `requestState` and share one atomic `PermitNonceStoreV2` (`nonceStore`) to enforce single-use `jti` consumption across horizontal instances. Omitting `nonceStore` creates a process-local `InMemoryPermitNonceStoreV2`, which is suitable for single-process local development and tests only.
+
+For `MCP 2025-11-25` clients, use `createUrlElicitationChallenge` (`SEP-1036`, `mode: "url"`) and `formatInsufficientScopeHeader` (`HTTP 403` scope-union). For Vercel AI SDK tools, use `createVercelToolApprovalGate` targeting `toolApproval: "user-approval"` with a shared `nonceStore` in multi-replica deployments.
 
 ## Quickstart: Voice-AI Webhook Guards (LiveKit, Vapi, Retell)
 
@@ -159,6 +182,7 @@ const guard = createLiveKitToolGuard({
   audience: "https://mcp.acme-bank.example/v1/mcp",
   policy,
   jwks,
+  nonceStore: sharedNonceStore,
 });
 
 const verdict = await guard.guardToolCall({
@@ -171,7 +195,7 @@ const verdict = await guard.guardToolCall({
 });
 ```
 
-Raw un-denoised audio should always be streamed to `/v1/voice/stream` before any neural denoiser or STT stage. When a session verdict returns `suspicious` or `insufficient_signal`, the guard returns `status: "step_up_required"` to request passkey approval.
+Stream raw un-denoised audio to `/v1/voice/stream` before any neural denoiser or STT stage. With only `voiceVerdictJws`, the guard returns `status: "permit_required"` for verified human speech. It returns `status: "step_up_required"` when audio is `suspicious`, audio is `insufficient_signal`, or policy requires passkey approval. For a DPoP-bound policy, settle through `verifyAgentPermitV2` with the proof, exact voice action, expected session ID, and shared replay stores. Execute the tool only after verification returns `allow`.
 
 ## Verify passkey approvals (`@entros/verify/permit` and `@entros/verify/react`)
 
@@ -206,6 +230,7 @@ Deterministic fixtures under `spec/vectors/agent-permit-v2/` (excluded from npm 
 - `webauthn-p256-vectors.json`: Low-S and high-S DER P-256 assertions, `UP`/`UV` flags, `rpIdHash`, origin, challenge, and `signCount` rollback checks.
 - `scitt-receipt-vectors.json`: Definite-length CBOR Tag `18` `COSE_Sign1` receipts (`headers 1, 4, 395, 396`) and `RFC 9162` Merkle inclusion proofs.
 - `policy-v2-vectors.json`: All 7 `assurance_tier` values, anti-downgrade refusals, freshness monotonicity, partial-spoof spans, consistency drift, DPoP `cnf.jkt`, non-mutating prechecks, and 32-way concurrent `jti` replay races.
+- `wire-contracts.json`: Canonical REST and WebSocket codec mappings and HTTP wire contracts shared across Rust, TypeScript, and Python.
 
 ## Development and Verification
 

@@ -8,7 +8,7 @@ First-party Pipecat `FrameProcessor` plugin for the Entros Live Human-Presence a
 
 ## Install from source
 
-Build from the `develop` checkout. Run this command from the repository root.
+Install from a local repository checkout. Run this command from the repository root.
 
 ```bash
 python -m pip install ./python ./python/plugins/pipecat-entros
