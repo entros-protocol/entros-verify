@@ -120,7 +120,7 @@ export class JwksCache implements JwksResolver {
   readonly #jwksUrl: string;
   readonly #ttlSeconds: number;
   readonly #negativeCacheSeconds: number;
-  readonly #localRevoked: ReadonlySet<string>;
+  readonly #localRevoked: Set<string>;
   readonly #fetchImpl: typeof globalThis.fetch;
   readonly #nowSeconds: () => number;
   readonly #timeoutMs: number;
@@ -164,11 +164,31 @@ export class JwksCache implements JwksResolver {
     this.#jwksUrl = options.jwksUrl;
     this.#ttlSeconds = ttl;
     this.#negativeCacheSeconds = neg;
-    this.#localRevoked = toRevokedSet(options.revokedKids);
+    this.#localRevoked = new Set(toRevokedSet(options.revokedKids));
     this.#fetchImpl = fetchImpl;
     this.#nowSeconds =
       options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
     this.#timeoutMs = options.timeoutMs ?? 5_000;
+  }
+
+  /**
+   * Clears cached JWKS entries and negative cache so the next lookup refreshes from origin.
+   */
+  invalidate(): void {
+    this.#entries = null;
+    this.#fetchedAt = 0;
+    this.#lastRefreshAttemptAt = 0;
+    this.#unknownNegativeCache.clear();
+  }
+
+  /**
+   * Immediately marks a key identifier as revoked in this cache instance.
+   */
+  revokeKid(kid: string): void {
+    if (typeof kid !== "string" || kid.trim().length === 0) {
+      throw new Error("kid must be a non-empty string");
+    }
+    this.#localRevoked.add(kid);
   }
 
   async #refresh(now: number): Promise<void> {

@@ -195,9 +195,16 @@ class Actor(StrictModel):
     """AI agent workload identity carried inside an AgentPermit v2."""
 
     id: str = Field(min_length=1, max_length=256)
-    client_id: str | None = None
-    key_jkt: str | None = None
+    client_id: str | None = Field(default=None, min_length=1)
+    key_jkt: str | None = Field(default=None, min_length=1)
     act: JsonObject | None = None
+
+    @field_validator("id")
+    @classmethod
+    def _validate_actor_id_ascii(cls, value: str) -> str:
+        if not all(0x20 <= ord(ch) <= 0x7E for ch in value):
+            raise ValueError("actor.id must contain printable ASCII characters")
+        return value
 
 
 class Continuity(StrictModel):
@@ -232,13 +239,13 @@ class AgentPermitV2(StrictModel):
     freshness_verified_at: int
     continuity: Continuity
     uniqueness_status: UniquenessStatus
-    voice_verdict_jws: str | None
+    voice_verdict_jws: str | None = Field(min_length=1)
     webauthn_assertion_digest: str | None
     policy_id: str
-    scitt_receipt: str | None
+    scitt_receipt: str | None = Field(min_length=1)
     cnf: ConfirmationClaim | None = None
     authorization_details: list[JsonObject] | None = None
-    txn: str | None = None
+    txn: str | None = Field(default=None, min_length=1)
 
 
 class CanonicalAction(StrictModel):
@@ -327,6 +334,9 @@ class ScittReceiptResult(StrictModel):
     payload: ScittDecisionPayload
 
 
+WebAuthnChallengeVersion = Literal["v2", "v2.1"]
+
+
 class WebAuthnAssertionInput(StrictModel):
     """Raw WebAuthn navigator.credentials.get() assertion fields for zero-CBOR verification."""
 
@@ -339,6 +349,8 @@ class WebAuthnAssertionInput(StrictModel):
     expected_origin: str
     stored_sign_count: int | None = Field(default=None, ge=0)
     allow_cross_origin: bool = False
+    challenge_version: WebAuthnChallengeVersion = "v2"
+    challenge_exp: int | None = Field(default=None, ge=946_684_800, le=253_402_300_799)
 
 
 class WebAuthnVerificationResult(StrictModel):

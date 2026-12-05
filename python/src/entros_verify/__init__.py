@@ -75,6 +75,7 @@ from entros_verify.models import (
     VoiceRules,
     VoiceVerdictValue,
     WebAuthnAssertionInput,
+    WebAuthnChallengeVersion,
     WebAuthnVerificationResult,
 )
 from entros_verify.nonce_store import (
@@ -86,6 +87,8 @@ from entros_verify.nonce_store import (
 from entros_verify.policy import (
     AGENT_PERMIT_TYP,
     evaluate_policy_v2,
+    inspect_agent_permit_v2,
+    inspect_agent_permit_v2_async,
     verify_agent_permit_v2,
     verify_agent_permit_v2_async,
 )
@@ -114,8 +117,10 @@ from entros_verify.voice import (
     verify_voice_liveness_verdict_async,
 )
 from entros_verify.webauthn import (
+    WEBAUTHN_CHALLENGE_V2_1_DOMAIN,
     compute_webauthn_assertion_digest,
     derive_webauthn_challenge,
+    derive_webauthn_challenge_bound,
     verify_webauthn_assertion,
 )
 
@@ -124,6 +129,7 @@ __version__ = "1.0.0"
 __all__ = [
     "AGENT_PERMIT_TYP",
     "VOICE_VERDICT_TYP",
+    "WEBAUTHN_CHALLENGE_V2_1_DOMAIN",
     "AbstainReason",
     "ActionKind",
     "Actor",
@@ -191,6 +197,7 @@ __all__ = [
     "VoiceVerdictVerificationResult",
     "VoiceWireEncoding",
     "WebAuthnAssertionInput",
+    "WebAuthnChallengeVersion",
     "WebAuthnVerificationResult",
     "__version__",
     "build_canonical_action",
@@ -201,8 +208,11 @@ __all__ = [
     "compute_jwk_thumbprint",
     "compute_webauthn_assertion_digest",
     "derive_webauthn_challenge",
+    "derive_webauthn_challenge_bound",
     "evaluate_policy_v2",
     "hash_action_v2",
+    "inspect_agent_permit_v2",
+    "inspect_agent_permit_v2_async",
     "is_canonical_audience_uri",
     "is_canonical_issuer_uri",
     "is_canonical_uri",

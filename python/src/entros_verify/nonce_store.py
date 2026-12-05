@@ -188,6 +188,15 @@ class InMemoryPermitNonceStoreV2:
         with self._lock:
             existing = self._records.get(jti)
             if existing is not None:
+                if (
+                    existing.request_digest is not None
+                    and existing.request_digest != request_digest
+                ):
+                    return NonceConsumeResult(status="not_found")
+                if existing.aud is not None and existing.aud != aud:
+                    return NonceConsumeResult(status="not_found")
+                if existing.policy_id is not None and existing.policy_id != policy_id:
+                    return NonceConsumeResult(status="not_found")
                 if existing.consumed_at is not None:
                     return NonceConsumeResult(
                         status="already_consumed",
@@ -196,16 +205,6 @@ class InMemoryPermitNonceStoreV2:
                     )
                 if now_seconds >= existing.expires_at:
                     return NonceConsumeResult(status="expired", record=existing)
-                if (
-                    existing.request_digest is not None
-                    and request_digest is not None
-                    and existing.request_digest != request_digest
-                ):
-                    return NonceConsumeResult(status="not_found")
-                if existing.aud is not None and aud is not None and existing.aud != aud:
-                    return NonceConsumeResult(status="not_found")
-                if existing.policy_id is not None and existing.policy_id != policy_id:
-                    return NonceConsumeResult(status="not_found")
                 consumed = PermitNonceRecord(
                     jti=existing.jti,
                     expires_at=existing.expires_at,

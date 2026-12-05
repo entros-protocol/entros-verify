@@ -33,12 +33,19 @@ from entros_verify.models import (
     WebAuthnAssertionInput,
     WebAuthnVerificationResult,
 )
+from entros_verify.uri import is_canonical_audience_uri
 
 WEBAUTHN_CHALLENGE_PREFIX = b"Entros-WebAuthn-Challenge-v2\n"
+WEBAUTHN_CHALLENGE_V2_1_DOMAIN = "Entros-WebAuthn-Challenge-v2.1"
+WEBAUTHN_CHALLENGE_V2_1_PREFIX = b"Entros-WebAuthn-Challenge-v2.1\n"
 WEBAUTHN_ASSERTION_PREFIX = b"Entros-WebAuthn-Assertion-v2\n"
 FLAG_UP = 0x01
 FLAG_UV = 0x04
 MIN_AUTH_DATA_LEN = 37
+MAX_IDENTIFIER_LENGTH = 128
+MAX_RP_ID_LENGTH = 253
+MIN_UNIX_SECONDS = 946_684_800
+MAX_UNIX_SECONDS = 253_402_300_799
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _HEX130_RE = re.compile(r"^[0-9a-fA-F]{130}$")
 _ZERO_HEX64 = "0" * 64
@@ -138,6 +145,55 @@ def derive_webauthn_challenge(jti: str, request_digest: str) -> tuple[bytes, str
     return digest, b64url_encode_nopad(digest)
 
 
+def derive_webauthn_challenge_bound(
+    *,
+    jti: str,
+    request_digest: str,
+    aud: str,
+    policy_id: str,
+    rp_id: str,
+    exp: int,
+) -> tuple[bytes, str]:
+    """Derive 32-byte context-bound v2.1 WebAuthn challenge and unpadded Base64URL encoding."""
+    if not _is_non_zero_hex64(jti):
+        raise ValueError("Permit jti must be a non-zero 64-char lowercase hex string")
+    if not _is_non_zero_hex64(request_digest):
+        raise ValueError("Permit request_digest must be a non-zero 64-char lowercase hex string")
+    if not is_canonical_audience_uri(aud):
+        raise ValueError("Permit aud must be a canonical RFC 8707 audience URI")
+    if (
+        not isinstance(policy_id, str)
+        or not (1 <= len(policy_id) <= MAX_IDENTIFIER_LENGTH)
+        or policy_id != policy_id.strip()
+        or not all(0x20 <= ord(ch) <= 0x7E for ch in policy_id)
+    ):
+        raise ValueError(
+            "policy_id must be a trimmed non-empty printable ASCII string up to 128 chars"
+        )
+    if (
+        not isinstance(rp_id, str)
+        or not (1 <= len(rp_id) <= MAX_RP_ID_LENGTH)
+        or not all(0x21 <= ord(ch) <= 0x7E for ch in rp_id)
+    ):
+        raise ValueError("rp_id must be a non-empty visible ASCII string up to 253 chars")
+    if type(exp) is not int or not (MIN_UNIX_SECONDS <= exp <= MAX_UNIX_SECONDS):
+        raise ValueError("Challenge exp must fall within canonical Unix second bounds")
+
+    tuple_bytes = canonicalize_jcs_bytes(
+        {
+            "aud": aud,
+            "exp": exp,
+            "jti": jti,
+            "policy_id": policy_id,
+            "request_digest": request_digest,
+            "rp_id": rp_id,
+        },
+        field="webauthn_challenge",
+    )
+    digest = hashlib.sha256(WEBAUTHN_CHALLENGE_V2_1_PREFIX + tuple_bytes).digest()
+    return digest, b64url_encode_nopad(digest)
+
+
 def compute_webauthn_assertion_digest(
     *,
     authenticator_data: bytes,
@@ -167,6 +223,9 @@ def verify_webauthn_assertion(
     jti: str,
     request_digest: str,
     expected_assertion_digest: str | None = None,
+    aud: str | None = None,
+    policy_id: str | None = None,
+    challenge_exp: int | None = None,
 ) -> WebAuthnVerificationResult:
     """Verify a raw WebAuthn P-256 assertion without CBOR dependencies.
 
@@ -198,7 +257,25 @@ def verify_webauthn_assertion(
     try:
         expected_rp_id_hash = hashlib.sha256(assertion.expected_rp_id.encode("utf-8")).digest()
         expected_origin_bytes = assertion.expected_origin.encode("utf-8")
-        _, expected_challenge_b64url = derive_webauthn_challenge(jti, request_digest)
+        if assertion.challenge_version == "v2.1":
+            effective_exp = (
+                challenge_exp if challenge_exp is not None else assertion.challenge_exp
+            )
+            if aud is None or policy_id is None or effective_exp is None:
+                return WebAuthnVerificationResult(
+                    ok=False,
+                    reason=RefusalCode.WEBAUTHN_ASSERTION_INVALID,
+                )
+            _, expected_challenge_b64url = derive_webauthn_challenge_bound(
+                jti=jti,
+                request_digest=request_digest,
+                aud=aud,
+                policy_id=policy_id,
+                rp_id=assertion.expected_rp_id,
+                exp=effective_exp,
+            )
+        else:
+            _, expected_challenge_b64url = derive_webauthn_challenge(jti, request_digest)
     except (ValueError, UnicodeEncodeError):
         return WebAuthnVerificationResult(
             ok=False,

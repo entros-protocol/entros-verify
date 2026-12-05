@@ -27,6 +27,7 @@ from entros_verify import (
     canonicalize_action_v2,
     canonicalize_jcs,
     derive_webauthn_challenge,
+    derive_webauthn_challenge_bound,
     hash_action_v2,
     verify_agent_permit_v2,
     verify_agent_permit_v2_async,
@@ -161,6 +162,7 @@ def test_jws_eddsa_valid_parity_vectors() -> None:
         expected_request_digest=cast(str, expected_claims["request_digest"]),
         jwks=jwks,
         now_seconds=now,
+        nonce_store=InMemoryPermitNonceStoreV2(),
     )
     assert permit_res.ok, f"valid_agent_permit failed: {permit_res}"
     assert permit_res.permit is not None
@@ -279,6 +281,113 @@ def test_webauthn_p256_parity_vectors() -> None:
         assert res.reason == expected_reason, f"{vec_id}: got {res.reason}, want {expected_reason}"
 
 
+def test_webauthn_p256_v2_1_bound_parity_vectors() -> None:
+    data = _load_json("webauthn-p256-v2.1-vectors.json")
+    deriv = cast(dict[str, object], data["challenge_derivation"])
+    jti = cast(str, deriv["jti"])
+    req_digest = cast(str, deriv["request_digest"])
+    aud = cast(str, deriv["aud"])
+    policy_id = cast(str, deriv["policy_id"])
+    rp_id = cast(str, deriv["rp_id"])
+    exp = cast(int, deriv["exp"])
+
+    chal_bytes, chal_b64 = derive_webauthn_challenge_bound(
+        jti=jti,
+        request_digest=req_digest,
+        aud=aud,
+        policy_id=policy_id,
+        rp_id=rp_id,
+        exp=exp,
+    )
+    assert chal_bytes.hex() == deriv["expected_challenge_hex"]
+    assert chal_b64 == deriv["expected_challenge_b64url"]
+
+    pub_info = cast(dict[str, object], data["public_key"])
+    pub_jwk = cast(JsonObject, pub_info["jwk"])
+    expected_origin = cast(str, data["expected_origin"])
+
+    valid_cases = cast(list[dict[str, object]], data["valid"])
+    assert len(valid_cases) == 2
+    for case in valid_cases:
+        raw = cast(dict[str, object], case["assertion"])
+        expected_digest = cast(str, case["expected_assertion_digest"])
+        stored_count = cast(int | None, case.get("stored_sign_count"))
+        res = verify_webauthn_assertion(
+            WebAuthnAssertionInput(
+                authenticator_data=cast(str, raw["authenticator_data"]),
+                client_data_json=cast(str, raw["client_data_json"]),
+                signature=cast(str, raw["signature"]),
+                credential_id=cast(str, raw["credential_id"]),
+                public_key=pub_jwk,
+                expected_rp_id=rp_id,
+                expected_origin=expected_origin,
+                stored_sign_count=stored_count,
+                challenge_version="v2.1",
+                challenge_exp=exp,
+            ),
+            jti=jti,
+            request_digest=req_digest,
+            expected_assertion_digest=expected_digest,
+            aud=aud,
+            policy_id=policy_id,
+        )
+        assert res.ok, f"{case['id']} failed: {res}"
+        assert res.assertion_digest == expected_digest
+
+    invalid_cases = cast(list[dict[str, object]], data["invalid_context"])
+    assert len(invalid_cases) == 5
+    for case in invalid_cases:
+        raw = cast(dict[str, object], case["assertion"])
+        expected_reason = RefusalCode(cast(str, case["expected_reason"]))
+        res = verify_webauthn_assertion(
+            WebAuthnAssertionInput(
+                authenticator_data=cast(str, raw["authenticator_data"]),
+                client_data_json=cast(str, raw["client_data_json"]),
+                signature=cast(str, raw["signature"]),
+                credential_id=cast(str, raw["credential_id"]),
+                public_key=pub_jwk,
+                expected_rp_id=cast(str, case["rp_id"]),
+                expected_origin=expected_origin,
+                challenge_version="v2.1",
+                challenge_exp=cast(int, case["exp"]),
+            ),
+            jti=jti,
+            request_digest=req_digest,
+            aud=cast(str, case["aud"]),
+            policy_id=cast(str, case["policy_id"]),
+        )
+        assert not res.ok, f"{case['id']} unexpectedly passed"
+        assert res.reason == expected_reason
+
+    with pytest.raises(ValueError):
+        derive_webauthn_challenge_bound(
+            jti=jti,
+            request_digest=req_digest,
+            aud="http://evil.example/mcp",
+            policy_id=policy_id,
+            rp_id=rp_id,
+            exp=exp,
+        )
+    with pytest.raises(ValueError):
+        derive_webauthn_challenge_bound(
+            jti=jti,
+            request_digest=req_digest,
+            aud=aud,
+            policy_id=policy_id,
+            rp_id="bad host",
+            exp=exp,
+        )
+    with pytest.raises(ValueError):
+        derive_webauthn_challenge_bound(
+            jti=jti,
+            request_digest=req_digest,
+            aud=aud,
+            policy_id=policy_id,
+            rp_id=rp_id,
+            exp=True,
+        )
+
+
 def test_scitt_receipt_parity_vectors() -> None:
     data = _load_json("scitt-receipt-vectors.json")
     jwks = StaticJwksProvider(cast(dict[str, object], data["jwks"]))
@@ -340,6 +449,7 @@ def test_policy_v2_matrix_parity_vectors() -> None:
             action=action,
             now_seconds=now,
             dpop=dpop_input,
+            nonce_store=InMemoryPermitNonceStoreV2(),
         )
         assert res.decision == expected_decision, f"{vec_id}: got {res}, want {expected_decision}"
         if expected_decision == "allow":

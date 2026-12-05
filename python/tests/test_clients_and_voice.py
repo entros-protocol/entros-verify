@@ -17,9 +17,11 @@ from entros_verify import (
     AsyncEntrosClient,
     EntrosApiError,
     EntrosClient,
+    InMemoryPermitNonceStoreV2,
     IssuedPermitResponse,
     JwksCache,
     PolicyV2,
+    RefusalCode,
     ScittDecisionPayload,
     ScittReceiptResult,
     StaticJwksProvider,
@@ -427,14 +429,45 @@ def test_sync_entros_client_endpoints_and_zero_audio_leak() -> None:
         )
         assert not online_409.verified and online_409.refusal_code == "nonce_replayed"
 
-        offline = client.verify_permit_offline(
+        offline_missing_store = client.verify_permit_offline(
             permit_jws,
             policy=policy,
             expected_audience="https://mcp.acme.example/v1/mcp",
             action=action,
             now_seconds=now,
         )
+        assert not offline_missing_store.ok
+        assert offline_missing_store.decision == "unavailable"
+        assert offline_missing_store.reason == RefusalCode.STATE_UNAVAILABLE
+
+        inspected = client.inspect_permit_offline(
+            permit_jws,
+            policy=policy,
+            expected_audience="https://mcp.acme.example/v1/mcp",
+            action=action,
+            now_seconds=now,
+        )
+        assert inspected.ok and inspected.scitt_receipt is not None
+
+        offline_store = InMemoryPermitNonceStoreV2()
+        offline = client.verify_permit_offline(
+            permit_jws,
+            policy=policy,
+            expected_audience="https://mcp.acme.example/v1/mcp",
+            action=action,
+            now_seconds=now,
+            nonce_store=offline_store,
+        )
         assert offline.ok and offline.scitt_receipt is not None
+        offline_replay = client.verify_permit_offline(
+            permit_jws,
+            policy=policy,
+            expected_audience="https://mcp.acme.example/v1/mcp",
+            action=action,
+            now_seconds=now,
+            nonce_store=offline_store,
+        )
+        assert not offline_replay.ok and offline_replay.reason == RefusalCode.NONCE_REPLAYED
 
         receipt = client.get_receipt("5" * 64, verify=True)
         assert isinstance(receipt, ScittReceiptResult)
@@ -734,3 +767,24 @@ async def test_client_fail_closed_verify_receipt_consistency_voice_null_jwks_and
             assert long_b64 not in err_text
             assert "[redacted]" in err_text
             assert len(err_text) <= 240
+
+
+async def test_client_get_receipt_wraps_jwks_unavailable_into_api_error() -> None:
+    _priv, _jwks, _voice_jws, _permit_jws, scitt_b64, _now = _setup_fixture()
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/.well-known/jwks.json":
+            return httpx.Response(503, text="jwks down")
+        return httpx.Response(200, json={"jti": "5" * 64, "scitt_receipt": scitt_b64})
+
+    with EntrosClient("https://api.entros.io", transport=httpx.MockTransport(_handler)) as sync_c:
+        with pytest.raises(EntrosApiError) as sync_exc:
+            sync_c.get_receipt("5" * 64, verify=True)
+        assert sync_exc.value.error_code == "state_unavailable"
+
+    async with AsyncEntrosClient(
+        "https://api.entros.io", transport=httpx.MockTransport(_handler)
+    ) as async_c:
+        with pytest.raises(EntrosApiError) as async_exc:
+            await async_c.get_receipt("5" * 64, verify=True)
+        assert async_exc.value.error_code == "state_unavailable"

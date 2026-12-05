@@ -38,7 +38,11 @@ import {
   type VoiceLivenessVerdictClaims,
   type WebAuthnVerifyResult,
 } from "./types";
-import { deriveWebAuthnChallengeV2, verifyWebAuthnAssertionV2 } from "./webauthn";
+import {
+  deriveWebAuthnChallengeV2,
+  deriveWebAuthnChallengeV2Bound,
+  verifyWebAuthnAssertionV2,
+} from "./webauthn";
 
 const ASSURANCE_TIER_SET: ReadonlySet<string> = new Set(ALL_ASSURANCE_TIERS_V2);
 const CONTINUITY_MODES: ReadonlySet<string> = new Set<ContinuityModeV2>([
@@ -913,13 +917,31 @@ export async function verifyAgentPermitV2(
   let verifiedWebAuthn: Extract<WebAuthnVerifyResult, { ok: true }> | null =
     null;
   if (input.webauthn !== undefined) {
-    const derived = deriveWebAuthnChallengeV2(
-      permit.jti,
-      permit.request_digest,
-    );
+    const version = input.webauthn.challengeVersion ?? "v2";
+    let expectedChallenge: string;
+    try {
+      const derived =
+        version === "v2.1"
+          ? deriveWebAuthnChallengeV2Bound({
+              jti: permit.jti,
+              requestDigest: permit.request_digest,
+              aud: permit.aud,
+              policyId: permit.policy_id,
+              rpId: input.webauthn.expectedRpId,
+              exp: input.webauthn.challengeExp ?? permit.exp,
+            })
+          : deriveWebAuthnChallengeV2(permit.jti, permit.request_digest);
+      expectedChallenge = derived.challengeBase64Url;
+    } catch {
+      return deny(
+        "webauthn_assertion_invalid",
+        "Failed to derive WebAuthn challenge",
+        permit,
+      );
+    }
     const waRes = verifyWebAuthnAssertionV2({
       ...input.webauthn,
-      expectedChallenge: derived.challengeBase64Url,
+      expectedChallenge,
     });
     if (!waRes.ok) {
       return deny(waRes.reason, waRes.detail, permit);
@@ -1049,6 +1071,17 @@ export async function verifyAgentPermitV2(
       );
     }
   }
+  if (
+    input.nonceStore === undefined &&
+    input.allowReplayWithoutNonceStore !== true
+  ) {
+    return unavailable(
+      "PermitNonceStoreV2 is required for single-use verification; pass nonceStore or use inspectAgentPermitV2 for non-mutating inspection",
+      permit,
+      postPrecheckNow,
+    );
+  }
+
   if (verifiedDpop !== null) {
     const dpopMaxAge = input.dpop?.maxAgeSeconds ?? 60;
     if (postPrecheckNow - verifiedDpop.iat > dpopMaxAge) {
@@ -1142,4 +1175,27 @@ export async function verifyAgentPermitV2(
     scittReceipt: verifiedScitt,
     evaluatedAt: postPrecheckNow,
   };
+}
+
+export type InspectAgentPermitV2Input = Omit<
+  VerifyAgentPermitV2Input,
+  "nonceStore" | "requireRegisteredNonce" | "allowReplayWithoutNonceStore" | "dpop"
+> & {
+  dpop?: Omit<NonNullable<VerifyAgentPermitV2Input["dpop"]>, "jtiStore">;
+};
+
+/**
+ * Inspects an `Entros-Agent-Permit-v2` without consuming a single-use nonce or DPoP jti.
+ *
+ * Use strictly for read-only inspection or pre-flight diagnostics. Never authorize
+ * privileged tool execution from inspection alone; use `verifyAgentPermitV2` with an
+ * explicit `nonceStore`.
+ */
+export function inspectAgentPermitV2(
+  input: InspectAgentPermitV2Input,
+): Promise<VerifyAgentPermitV2Result> {
+  return verifyAgentPermitV2({
+    ...input,
+    allowReplayWithoutNonceStore: true,
+  });
 }

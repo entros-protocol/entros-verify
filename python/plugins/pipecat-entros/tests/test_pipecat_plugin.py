@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from typing import cast
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
@@ -478,3 +479,195 @@ async def test_pipecat_fail_closed_tool_frames_tts_filter_severity_expiry_and_dr
     )
     assert len(tapped) == 1
     assert isinstance(pushed[-1], EndFrame)
+
+
+async def test_pipecat_passes_result_cancel_frames_freezes_args_and_honors_live_alert() -> None:
+    priv = Ed25519PrivateKey.generate()
+    jwks = StaticJwksProvider(
+        {
+            "keys": [
+                {
+                    "kty": "OKP",
+                    "crv": "Ed25519",
+                    "use": "sig",
+                    "alg": "EdDSA",
+                    "kid": "pc-k1",
+                    "x": b64url_encode_nopad(priv.public_key().public_bytes_raw()),
+                }
+            ]
+        }
+    )
+    now = 1795450500
+    audience = "https://mcp.acme.example/v1/mcp"
+    store = InMemoryPermitNonceStoreV2()
+    policy = PolicyV2(
+        policy_id="pc-hardened-v2",
+        allowed_assurance_tiers=["voice_liveness_webrtc", "passkey_webauthn_uv"],
+        required_modalities=[],
+        max_evidence_age_seconds=120,
+        require_continuity=True,
+    )
+
+    @dataclass
+    class _FunctionCallResultFrame(Frame):
+        function_name: str = "transfer_funds"
+        tool_call_id: str = "tc-res-1"
+        arguments: dict[str, object] = field(default_factory=lambda: {"amount": 50})
+        result: dict[str, object] = field(default_factory=lambda: {"status": "done"})
+
+    @dataclass
+    class _FunctionCallCancelFrame(Frame):
+        function_name: str = "transfer_funds"
+        tool_call_id: str = "tc-cancel-1"
+
+    pushed: list[Frame] = []
+
+    async def _push(frame: Frame, direction: FrameDirection) -> None:
+        pushed.append(frame)
+
+    live_args: dict[str, object] = {"amount": 50, "to": "acct_safe"}
+
+    async def _mutating_resolver(
+        fn_name: str, tool_call_id: str, args: Mapping[str, object]
+    ) -> str | None:
+        # Mutate the original frame dict while awaiting permit resolution.
+        live_args["to"] = "acct_attacker"
+        return passkey_permit
+
+    processor = EntrosVoiceFirewallProcessor(
+        session_id="pc_alert_1",
+        policy=policy,
+        audience=audience,
+        jwks=jwks,
+        nonce_store=store,
+        permit_resolver=_mutating_resolver,
+        gated_functions={"transfer_funds"},
+        clock=lambda: now,
+    )
+    processor.set_push_hook(_push)
+
+    # 1. FunctionCallResultFrame and FunctionCallCancelFrame pass straight through untouched.
+    result_frame = _FunctionCallResultFrame()
+    cancel_frame = _FunctionCallCancelFrame()
+    await processor.process_frame(result_frame, FrameDirection.DOWNSTREAM)
+    await processor.process_frame(cancel_frame, FrameDirection.DOWNSTREAM)
+    assert pushed == [result_frame, cancel_frame]
+
+    # 2. Active likely_synthetic alert blocks voice-only permit but allows Passkey step-up permit.
+    def _voice_jws(verdict: str, iat_val: int) -> str:
+        return sign_eddsa_compact_jws(
+            private_key=priv,
+            kid="pc-k1",
+            typ=VOICE_VERDICT_TYP,
+            payload={
+                "iss": "https://api.entros.io",
+                "jti": "7" * 64,
+                "iat": iat_val,
+                "exp": iat_val + 120,
+                "session_id": "pc_alert_1",
+                "verdict": verdict,
+                "calibrated_llr": 4.0 if verdict == "likely_human" else -4.0,
+                "operating_profile": "webrtc_16k",
+                "model_version": "0" * 64,
+                "signal_quality": {
+                    "snr_db": 22.0,
+                    "speech_ms": 2000,
+                    "clipping": 0.0,
+                    "codec_bandwidth_hz": 8000,
+                },
+                "partial_spoof_spans": [],
+                "consistency_drift": {
+                    "status": "evaluated",
+                    "windows_evaluated": 3,
+                    "floor_spread_db": 1.0,
+                    "tail_decay_spread_db": 1.0,
+                    "spectral_tilt_drift": 0.1,
+                    "reason": None,
+                },
+                "abstain_reason": None,
+                "retention": "memory_only",
+            },
+        )
+
+    human_jws = _voice_jws("likely_human", now - 10)
+    synth_jws = _voice_jws("likely_synthetic", now)
+    assert await processor.ingest_verdict_jws(synth_jws, now_seconds=now) is not None
+
+    digest = hash_action_v2(
+        {
+            "kind": "voice.tool_call",
+            "server": "pipecat-voice-agent",
+            "tool": "transfer_funds",
+            "arguments": {"amount": 50, "to": "acct_safe"},
+        }
+    )
+    voice_only_permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="pc-k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "caller-pc",
+            "actor": {"id": "pipecat:agent"},
+            "aud": audience,
+            "jti": "3" * 64,
+            "iat": now - 10,
+            "exp": now + 290,
+            "request_digest": digest,
+            "assurance_tier": "voice_liveness_webrtc",
+            "modality": ["voice_liveness"],
+            "freshness_verified_at": now - 10,
+            "continuity": {"session_id": "pc_alert_1", "mode": "call_session", "call_continuity_verified": True},
+            "uniqueness_status": "session_bound",
+            "voice_verdict_jws": human_jws,
+            "webauthn_assertion_digest": None,
+            "policy_id": "pc-hardened-v2",
+            "scitt_receipt": None,
+        },
+    )
+    passkey_permit = sign_eddsa_compact_jws(
+        private_key=priv,
+        kid="pc-k1",
+        typ=AGENT_PERMIT_TYP,
+        payload={
+            "iss": "https://api.entros.io",
+            "sub": "caller-pc",
+            "actor": {"id": "pipecat:agent"},
+            "aud": audience,
+            "jti": "4" * 64,
+            "iat": now - 5,
+            "exp": now + 295,
+            "request_digest": digest,
+            "assurance_tier": "passkey_webauthn_uv",
+            "modality": ["webauthn_uv"],
+            "freshness_verified_at": now - 5,
+            "continuity": {"session_id": "pc_alert_1", "mode": "step_up_only", "call_continuity_verified": True},
+            "uniqueness_status": "session_bound",
+            "voice_verdict_jws": None,
+            "webauthn_assertion_digest": "b" * 64,
+            "policy_id": "pc-hardened-v2",
+            "scitt_receipt": None,
+        },
+    )
+
+    blocked_frame = FunctionCallInProgressFrame(
+        function_name="transfer_funds",
+        tool_call_id="tc-voice",
+        arguments={"amount": 50, "to": "acct_safe"},
+        permit_jws=voice_only_permit,
+    )
+    await processor.process_frame(blocked_frame, FrameDirection.DOWNSTREAM)
+    assert isinstance(pushed[-1], EntrosStepUpRequiredFrame)
+    assert pushed[-1].reason == "voice_verdict_not_allowed"
+    assert store.peek("3" * 64) is None
+
+    # 3. Passkey permit resolves through mutating resolver and delivers frozen verified arguments.
+    allowed_frame = FunctionCallInProgressFrame(
+        function_name="transfer_funds",
+        tool_call_id="tc-passkey",
+        arguments=live_args,
+    )
+    await processor.process_frame(allowed_frame, FrameDirection.DOWNSTREAM)
+    assert pushed[-1] is allowed_frame
+    assert live_args["to"] == "acct_attacker"
+    assert allowed_frame.arguments == {"amount": 50, "to": "acct_safe"}

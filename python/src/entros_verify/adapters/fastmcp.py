@@ -8,6 +8,7 @@ Supports:
 
 from __future__ import annotations
 
+import copy
 import functools
 import hashlib
 import hmac
@@ -24,6 +25,7 @@ from urllib.parse import urlencode
 from pydantic import ValidationError
 
 from entros_verify.canonical import canonicalize_jcs_bytes, hash_action_v2
+from entros_verify.dpop import DpopJtiStore
 from entros_verify.errors import CanonicalizationError
 from entros_verify.jwks import JwksKeySource
 from entros_verify.jws import (
@@ -259,12 +261,17 @@ def format_insufficient_scope_header(existing_scopes: str | list[str] | tuple[st
 
 
 def _extract_permit_from_entry(entry: Mapping[str, object]) -> str | None:
-    for key in ("permit_jws", "permit", "content", "value"):
+    for key in ("permit_jws", "permitJws", "permit", "entros_permit", "content", "value"):
         val = entry.get(key)
         if isinstance(val, str) and val.count(".") == 2:
             return val
         if isinstance(val, Mapping):
-            nested = val.get("permit_jws") or val.get("permit")
+            nested = (
+                val.get("permit_jws")
+                or val.get("permitJws")
+                or val.get("permit")
+                or val.get("entros_permit")
+            )
             if isinstance(nested, str) and nested.count(".") == 2:
                 return nested
     return None
@@ -289,7 +296,7 @@ def _extract_permit_from_retry(
             and entry_elicitation != expected_elicitation_id
         ):
             return None
-        for key in ("permit_jws", "permit", "entros_permit"):
+        for key in ("permit_jws", "permitJws", "permit", "entros_permit"):
             val = input_responses.get(key)
             if isinstance(val, str) and val:
                 return val
@@ -311,6 +318,23 @@ def _extract_permit_from_retry(
     return None
 
 
+def _is_framework_context_arg(
+    param_name: str,
+    value: object,
+    *,
+    is_first_param: bool,
+    context_params: frozenset[str],
+) -> bool:
+    if param_name in context_params:
+        return True
+    if is_first_param and param_name in ("self", "cls"):
+        return True
+    if isinstance(value, (str, bytes, int, float, bool, list, dict, tuple, type(None))):
+        return False
+    cls = type(value)
+    return cls.__name__ in ("Context", "RunContext", "ToolContext")
+
+
 def require_human_consent(
     *,
     policy: PolicyV2,
@@ -324,6 +348,12 @@ def require_human_consent(
     request_state_secret: bytes | None = None,
     challenge_ttl_seconds: int = 300,
     require_registered_nonce: bool = True,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    dpop_jti_store: DpopJtiStore | None = None,
+    expected_session_id: str | None = None,
+    context_params: set[str] | frozenset[str] | None = None,
     on_scitt_receipt: Callable[[ScittReceiptResult], None] | None = None,
     jti_generator: Callable[[], str] | None = None,
     clock: Callable[[], int] | None = None,
@@ -333,8 +363,9 @@ def require_human_consent(
     Round 1 (missing permit): emits MCP 2026-07-28 InputRequiredResult (MRTR) or
     MCP 2025-11-25 SEP-1036 URL-Mode Elicitation challenge and does not run the tool.
     Round 2 (with permit): in MRTR mode, requires and verifies HMAC requestState,
-    recomputes RFC 8785 request_digest from live arguments, runs all prechecks,
-    consumes jti atomically, invokes on_scitt_receipt if verified, and runs the tool once.
+    recomputes RFC 8785 request_digest from a frozen snapshot of the bound tool
+    arguments, runs all prechecks, consumes jti atomically, invokes on_scitt_receipt
+    if verified, and dispatches the exact verified arguments once.
     """
     if challenge_ttl_seconds < 30 or challenge_ttl_seconds > 900:
         raise ValueError("challenge_ttl_seconds must be within 30..900")
@@ -342,40 +373,87 @@ def require_human_consent(
         raise ValueError("audience must be a canonical RFC 8707 audience URI")
     if not is_canonical_issuer_uri(approval_base_url):
         raise ValueError("approval_base_url must be a canonical HTTPS or 127.0.0.1 URI")
-    if request_state_secret is not None and len(request_state_secret) < MIN_MRTR_SECRET_LEN:
+    if protocol_mode == "mcp_mrtr" and request_state_secret is None:
+        raise ValueError(
+            f"request_state_secret (at least {MIN_MRTR_SECRET_LEN} bytes) is required "
+            "when protocol_mode is 'mcp_mrtr'"
+        )
+    if request_state_secret is not None and (
+        not isinstance(request_state_secret, (bytes, bytearray))
+        or len(request_state_secret) < MIN_MRTR_SECRET_LEN
+    ):
         raise ValueError(f"request_state_secret must be at least {MIN_MRTR_SECRET_LEN} bytes")
 
     effective_ttl = min(challenge_ttl_seconds, policy.max_permit_lifetime_seconds)
-    hmac_secret = (
-        bytes(request_state_secret)
-        if request_state_secret is not None
-        else secrets.token_bytes(32)
-    )
+    hmac_secret = bytes(request_state_secret) if request_state_secret is not None else b""
+    excluded_context = frozenset(context_params or ())
     gen_jti = jti_generator or (lambda: secrets.token_hex(32))
     now_fn = clock or (lambda: int(time.time()))
 
     def _decorator(fn: Callable[..., object]) -> Callable[..., Awaitable[object]]:
         resolved_tool = tool_name or getattr(fn, "__name__", "mcp_tool")
         sig = inspect.signature(fn)
+        first_param_name = next(iter(sig.parameters), None)
 
         @functools.wraps(fn)
         async def _wrapper(*args: object, **kwargs: object) -> object:
             call_kwargs = dict(kwargs)
-            request_state_raw = call_kwargs.pop("requestState", None)
-            if request_state_raw is None:
-                request_state_raw = call_kwargs.pop("request_state", None)
-            input_responses = call_kwargs.pop("inputResponses", None)
-            if input_responses is None:
-                input_responses = call_kwargs.pop("input_responses", None)
-            explicit_permit = call_kwargs.pop("entros_permit", None)
-            if explicit_permit is None:
-                explicit_permit = call_kwargs.pop("permit_jws", None)
+            rs_camel = call_kwargs.pop("requestState", None)
+            rs_snake = call_kwargs.pop("request_state", None)
+            if rs_camel is not None and rs_snake is not None and rs_camel != rs_snake:
+                return _denial_response(
+                    RefusalCode.INVALID_PERMIT,
+                    "Conflicting requestState and request_state arguments",
+                )
+            request_state_raw = rs_camel if rs_camel is not None else rs_snake
+
+            ir_camel = call_kwargs.pop("inputResponses", None)
+            ir_snake = call_kwargs.pop("input_responses", None)
+            if ir_camel is not None and ir_snake is not None and ir_camel != ir_snake:
+                return _denial_response(
+                    RefusalCode.INVALID_PERMIT,
+                    "Conflicting inputResponses and input_responses arguments",
+                )
+            input_responses = ir_camel if ir_camel is not None else ir_snake
+
+            p_entros = call_kwargs.pop("entros_permit", None)
+            p_snake = call_kwargs.pop("permit_jws", None)
+            p_camel = call_kwargs.pop("permitJws", None)
+            provided_permits = [p for p in (p_entros, p_snake, p_camel) if p is not None]
+            if len(provided_permits) > 1 and any(
+                p != provided_permits[0] for p in provided_permits[1:]
+            ):
+                return _denial_response(
+                    RefusalCode.INVALID_PERMIT,
+                    "Conflicting permit arguments",
+                )
+            explicit_permit = provided_permits[0] if provided_permits else None
             webauthn_raw = call_kwargs.pop("webauthn_assertion", None)
             dpop_raw = call_kwargs.pop("dpop", None)
 
-            bound = sig.bind_partial(*args, **call_kwargs)
+            # Bind completely before nonce registration or consumption so invalid call
+            # signatures cannot burn or register challenges.
+            bound = sig.bind(*args, **call_kwargs)
             bound.apply_defaults()
-            tool_arguments: dict[str, object] = dict(bound.arguments)
+            tool_arguments: dict[str, object] = {}
+            for param_name, param_value in list(bound.arguments.items()):
+                if _is_framework_context_arg(
+                    param_name,
+                    param_value,
+                    is_first_param=(param_name == first_param_name),
+                    context_params=excluded_context,
+                ):
+                    continue
+                try:
+                    snapshot = copy.deepcopy(param_value)
+                except Exception as exc:
+                    return _denial_response(
+                        RefusalCode.REQUEST_DIGEST_MISMATCH,
+                        f"Tool argument '{param_name}' cannot be snapshotted: {type(exc).__name__}",
+                    )
+                tool_arguments[param_name] = snapshot
+                bound.arguments[param_name] = snapshot
+
             canonical_action: dict[str, object] = {
                 "kind": "mcp.tool_call",
                 "server": server,
@@ -543,9 +621,14 @@ def require_human_consent(
                 expected_audience=audience,
                 jwks=jwks,
                 action=canonical_action,
+                expected_session_id=expected_session_id,
                 now_seconds=now_fn,
+                voice_jwks=voice_jwks,
+                scitt_jwks=scitt_jwks,
+                revoked_kids=revoked_kids,
                 webauthn_assertion=webauthn_input,
                 dpop=dpop_input,
+                dpop_jti_store=dpop_jti_store,
                 nonce_store=effective_nonce_store,
                 require_registered_nonce=require_registered_nonce,
             )
@@ -559,7 +642,7 @@ def require_human_consent(
             if result.scitt_receipt is not None and on_scitt_receipt is not None:
                 on_scitt_receipt(result.scitt_receipt)
 
-            output = fn(*args, **call_kwargs)
+            output = fn(*bound.args, **bound.kwargs)
             if inspect.isawaitable(output):
                 return await output
             return output

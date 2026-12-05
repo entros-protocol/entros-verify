@@ -1,0 +1,132 @@
+{
+  "schema_version": "2.1",
+  "domain": "Entros-WebAuthn-Challenge-v2.1",
+  "challenge_derivation": {
+    "jti": "4f8c2a19d7e34b6081a5c9e02f3b4d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3",
+    "request_digest": "46cce3c855fad84ea66dc03884f83f836cbb17cf9171e41ecb0789f558265be4",
+    "aud": "https://treasury-mcp.entros.example/mcp",
+    "policy_id": "wire-transfer-high-v2",
+    "rp_id": "approve.entros.io",
+    "exp": 1796472000,
+    "expected_canonical_tuple": "{\"aud\":\"https://treasury-mcp.entros.example/mcp\",\"exp\":1796472000,\"jti\":\"4f8c2a19d7e34b6081a5c9e02f3b4d5e6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3\",\"policy_id\":\"wire-transfer-high-v2\",\"request_digest\":\"46cce3c855fad84ea66dc03884f83f836cbb17cf9171e41ecb0789f558265be4\",\"rp_id\":\"approve.entros.io\"}",
+    "expected_challenge_hex": "47df5a754a3b8430a19eecf9d9237743fc7a4e71ca2dda02499d538b0bdaa508",
+    "expected_challenge_b64url": "R99adUo7hDChnuz52SN3Q_x6TnHKLdoCSZ1TiwvapQg"
+  },
+  "public_key": {
+    "uncompressed_hex": "047a9a6a8285d40998193c119d90dfbf01eb9875a0ef083914808449a9795b9de923b8ad62545292243dfaa76fa6c4b0970dd74d7e69920527149dd58cd4d54808",
+    "uncompressed_b64url": "BHqaaoKF1AmYGTwRnZDfvwHrmHWg7wg5FICESal5W53pI7itYlRSkiQ9-qdvpsSwlw3XTX5pkgUnFJ3VjNTVSAg",
+    "jwk": {
+      "kty": "EC",
+      "crv": "P-256",
+      "x": "eppqgoXUCZgZPBGdkN-_AeuYdaDvCDkUgIRJqXlbnek",
+      "y": "I7itYlRSkiQ9-qdvpsSwlw3XTX5pkgUnFJ3VjNTVSAg"
+    }
+  },
+  "expected_rp_id": "approve.entros.io",
+  "expected_origin": "https://approve.entros.io",
+  "valid": [
+    {
+      "id": "webauthn-v2.1-valid-low-s",
+      "description": "Valid context-bound v2.1 P-256 DER assertion with low-S (s <= n/2), UP=1, UV=1",
+      "stored_sign_count": 41,
+      "expected_assertion_digest": "e25b6158bc040755322a85d63a0d415a293c135097df9a27aca546e477330779",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKg",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQD824l3wAzbeAn5G52vLIUQnlPK6X62S-yug0WqnFPVdgIgREh17S0pSwRAOVbDj6YBoBgbmmRggvKjdvgzn5o5vqg"
+      },
+      "is_high_s": false
+    },
+    {
+      "id": "webauthn-v2.1-valid-high-s",
+      "description": "Valid context-bound v2.1 P-256 DER assertion with high-S (s > n/2), UP=1, UV=1",
+      "stored_sign_count": 42,
+      "expected_assertion_digest": "efb5ddd78644ab17bb1bdfffc61ab22a369f72a563dfedd838bc58aecfef0b31",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKw",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEYCIQCUbdC0E_efsKrSOaY0-R2EsllFezPh6jD_y6qlT9SDhgIhAKVjstabzCYPXJm1FwjHTopxWlk-srlkZLPUD1YKiSHn"
+      },
+      "is_high_s": true
+    }
+  ],
+  "invalid_context": [
+    {
+      "id": "webauthn-v2.1-reject-tampered-aud",
+      "description": "Mutating aud must invalidate the derived v2.1 challenge",
+      "aud": "https://other-mcp.entros.example/mcp",
+      "policy_id": "wire-transfer-high-v2",
+      "rp_id": "approve.entros.io",
+      "exp": 1796472000,
+      "expected_reason": "webauthn_assertion_invalid",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKg",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQD824l3wAzbeAn5G52vLIUQnlPK6X62S-yug0WqnFPVdgIgREh17S0pSwRAOVbDj6YBoBgbmmRggvKjdvgzn5o5vqg"
+      }
+    },
+    {
+      "id": "webauthn-v2.1-reject-tampered-policy-id",
+      "description": "Mutating policy_id must invalidate the derived v2.1 challenge",
+      "aud": "https://treasury-mcp.entros.example/mcp",
+      "policy_id": "wire-transfer-low-v2",
+      "rp_id": "approve.entros.io",
+      "exp": 1796472000,
+      "expected_reason": "webauthn_assertion_invalid",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKg",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQD824l3wAzbeAn5G52vLIUQnlPK6X62S-yug0WqnFPVdgIgREh17S0pSwRAOVbDj6YBoBgbmmRggvKjdvgzn5o5vqg"
+      }
+    },
+    {
+      "id": "webauthn-v2.1-reject-tampered-rp-id",
+      "description": "Mutating rp_id must invalidate both rpIdHash and the derived v2.1 challenge",
+      "aud": "https://treasury-mcp.entros.example/mcp",
+      "policy_id": "wire-transfer-high-v2",
+      "rp_id": "other.entros.io",
+      "exp": 1796472000,
+      "expected_reason": "webauthn_assertion_invalid",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKg",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQD824l3wAzbeAn5G52vLIUQnlPK6X62S-yug0WqnFPVdgIgREh17S0pSwRAOVbDj6YBoBgbmmRggvKjdvgzn5o5vqg"
+      }
+    },
+    {
+      "id": "webauthn-v2.1-reject-tampered-exp",
+      "description": "Mutating exp must invalidate the derived v2.1 challenge",
+      "aud": "https://treasury-mcp.entros.example/mcp",
+      "policy_id": "wire-transfer-high-v2",
+      "rp_id": "approve.entros.io",
+      "exp": 1796472060,
+      "expected_reason": "webauthn_assertion_invalid",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAAKg",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoiUjk5YWRVbzdoRENobnV6NTJTTjNRX3g2VG5IS0xkb0NTWjFUaXd2YXBRZyIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQD824l3wAzbeAn5G52vLIUQnlPK6X62S-yug0WqnFPVdgIgREh17S0pSwRAOVbDj6YBoBgbmmRggvKjdvgzn5o5vqg"
+      }
+    },
+    {
+      "id": "webauthn-v2.1-reject-legacy-v2-challenge",
+      "description": "An assertion signed over legacy v2 challenge must fail under v2.1 challenge derivation",
+      "aud": "https://treasury-mcp.entros.example/mcp",
+      "policy_id": "wire-transfer-high-v2",
+      "rp_id": "approve.entros.io",
+      "exp": 1796472000,
+      "expected_reason": "webauthn_assertion_invalid",
+      "assertion": {
+        "credential_id": "kqdRjroLTj9VRjvfS0fxZUWIZUdZfzpTElAW2vxS4SU",
+        "authenticator_data": "ttgDdcX3aWXjG6A6hbWj4YLoNWJXDP-idyLnNUr8OLUFAAAALA",
+        "client_data_json": "eyJ0eXBlIjoid2ViYXV0aG4uZ2V0IiwiY2hhbGxlbmdlIjoicjRTYUJ0M3B5NkE5MHNRMFRWRHI0eEFPOUJBM2hKaGNSWHdCZjJzU1d5USIsIm9yaWdpbiI6Imh0dHBzOi8vYXBwcm92ZS5lbnRyb3MuaW8iLCJjcm9zc09yaWdpbiI6ZmFsc2V9",
+        "signature": "MEUCIQDIhqXTpd8lvDlwpAsoMtsyZeiC11EeCiq1n7wWpoPX7QIgeugAClRPuoWvPXtnC-WHj4jMm3upzHQvFfmEw4GKp_8"
+      }
+    }
+  ]
+}

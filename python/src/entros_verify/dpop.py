@@ -12,9 +12,10 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import inspect
 import json
 import threading
-from collections.abc import Mapping
+from collections.abc import Awaitable, Mapping
 from dataclasses import dataclass
 from typing import Protocol, runtime_checkable
 from urllib.parse import urlsplit, urlunsplit
@@ -58,7 +59,7 @@ class DpopVerificationResult:
 class DpopJtiStore(Protocol):
     """Protocol for tracking seen DPoP proof jti values to prevent replay."""
 
-    def consume(self, jti: str, expires_at: int, now_seconds: int) -> bool: ...
+    def consume(self, jti: str, expires_at: int, now_seconds: int) -> bool | Awaitable[bool]: ...
 
 
 class InMemoryDpopJtiStore:
@@ -356,6 +357,19 @@ def verify_dpop_proof(
             iat + max_age_seconds + MAX_CLOCK_SKEW_SECONDS,
             now_seconds,
         )
+        if inspect.isawaitable(fresh):
+            close = getattr(fresh, "close", None)
+            if callable(close):
+                close()
+            return DpopVerificationResult(
+                ok=False,
+                detail="Async DPoP jti store is not supported in synchronous verify_dpop_proof",
+            )
+        if type(fresh) is not bool:
+            return DpopVerificationResult(
+                ok=False,
+                detail="DPoP jti store returned a non-boolean result",
+            )
         if not fresh:
             return DpopVerificationResult(ok=False, detail="DPoP jti replay detected")
 

@@ -10,6 +10,8 @@ permitting transition to the tool node.
 from __future__ import annotations
 
 import asyncio
+import copy
+import hashlib
 import hmac
 import importlib
 import inspect
@@ -24,8 +26,9 @@ from urllib.parse import urlencode
 from pydantic import ValidationError
 
 from entros_verify.adapters.fastmcp import _JtiBoundNonceStore
-from entros_verify.canonical import hash_action_v2
-from entros_verify.errors import EntrosVerifyError
+from entros_verify.canonical import canonicalize_jcs_bytes, hash_action_v2
+from entros_verify.dpop import DpopJtiStore
+from entros_verify.errors import EntrosVerifyError, NonceStoreError
 from entros_verify.jwks import JwksKeySource
 from entros_verify.models import (
     CanonicalAction,
@@ -40,6 +43,9 @@ from entros_verify.policy import verify_agent_permit_v2, verify_agent_permit_v2_
 from entros_verify.uri import is_canonical_audience_uri, is_canonical_issuer_uri
 
 MAX_PENDING_CHALLENGES = 4_096
+MIN_CHALLENGE_SECRET_LEN = 32
+_LANGGRAPH_JTI_DOMAIN = b"Entros-LangGraph-Challenge-JTI-v2\n"
+_MAX_DERIVED_JTI_ATTEMPTS = 64
 PendingChallengeKey = tuple[str, str, str, str]
 
 
@@ -211,18 +217,65 @@ def _coerce_id_token(value: object) -> str | None:
     return None
 
 
+def _snapshot_action(action: CanonicalAction | Mapping[str, object]) -> dict[str, object]:
+    if isinstance(action, CanonicalAction):
+        return copy.deepcopy(
+            {
+                "kind": action.kind,
+                "server": action.server,
+                "tool": action.tool,
+                "arguments": action.arguments,
+                **({"rar_details": action.rar_details} if action.rar_details is not None else {}),
+            }
+        )
+    return copy.deepcopy(dict(action))
+
+
+def _derive_deterministic_jti(
+    *,
+    secret: bytes,
+    correlation_key: str,
+    request_digest: str,
+    audience: str,
+    policy_id: str,
+    attempt: int,
+) -> str:
+    material = canonicalize_jcs_bytes(
+        {
+            "v": 2,
+            "correlation_key": correlation_key,
+            "request_digest": request_digest,
+            "aud": audience,
+            "policy_id": policy_id,
+            "attempt": attempt,
+        },
+        field="langgraph_challenge",
+    )
+    return hmac.new(secret, _LANGGRAPH_JTI_DOMAIN + material, hashlib.sha256).hexdigest()
+
+
 def _extract_correlation_key(
     state: Mapping[str, object],
     config: Mapping[str, object] | None,
 ) -> str:
-    """Derive a per-thread/run correlation key so concurrent threads never share pending challenges."""
+    """Derive a per-thread/subgraph correlation key stable across interrupt and resume."""
     if isinstance(config, Mapping):
         configurable = config.get("configurable")
         if isinstance(configurable, Mapping):
-            for field in ("thread_id", "checkpoint_id", "run_id"):
-                token = _coerce_id_token(configurable.get(field))
-                if token is not None:
-                    return f"cfg:{field}:{token}"
+            ns = _coerce_id_token(configurable.get("checkpoint_ns"))
+            thread = _coerce_id_token(configurable.get("thread_id"))
+            if thread is not None:
+                return f"cfg:thread_id:{thread}|ns:{ns}" if ns is not None else f"cfg:thread_id:{thread}"
+            checkpoint = _coerce_id_token(configurable.get("checkpoint_id"))
+            if checkpoint is not None:
+                return (
+                    f"cfg:checkpoint_id:{checkpoint}|ns:{ns}"
+                    if ns is not None
+                    else f"cfg:checkpoint_id:{checkpoint}"
+                )
+            run = _coerce_id_token(configurable.get("run_id"))
+            if run is not None:
+                return f"cfg:run_id:{run}"
         run_token = _coerce_id_token(config.get("run_id"))
         if run_token is not None:
             return f"cfg:run_id:{run_token}"
@@ -279,6 +332,7 @@ def _validate_node_config(
     audience: str,
     approval_base_url: str,
     challenge_ttl_seconds: int,
+    challenge_secret: bytes | None = None,
 ) -> int:
     if challenge_ttl_seconds < 30 or challenge_ttl_seconds > 900:
         raise ValueError("challenge_ttl_seconds must be within 30..900")
@@ -286,6 +340,11 @@ def _validate_node_config(
         raise ValueError("audience must be a canonical RFC 8707 audience URI")
     if not is_canonical_issuer_uri(approval_base_url):
         raise ValueError("approval_base_url must be a canonical HTTPS or 127.0.0.1 URI")
+    if challenge_secret is not None and (
+        not isinstance(challenge_secret, (bytes, bytearray))
+        or len(challenge_secret) < MIN_CHALLENGE_SECRET_LEN
+    ):
+        raise ValueError(f"challenge_secret must be at least {MIN_CHALLENGE_SECRET_LEN} bytes")
     return min(challenge_ttl_seconds, policy.max_permit_lifetime_seconds)
 
 
@@ -343,6 +402,8 @@ def _finalize_consent_result(
     result: VerificationResult,
     jti: str,
     request_digest: str,
+    action: dict[str, object],
+    audience: str,
     key: PendingChallengeKey,
     pending_lock: threading.Lock,
     pending_challenges: dict[PendingChallengeKey, tuple[str, int]],
@@ -393,6 +454,8 @@ def _finalize_consent_result(
             "decision": "allow",
             "jti": result.permit.jti,
             "request_digest": result.permit.request_digest,
+            "aud": audience,
+            "action": copy.deepcopy(action),
             "assurance_tier": result.permit.assurance_tier,
             "modality": list(result.permit.modality),
             "policy_id": result.permit.policy_id,
@@ -409,6 +472,12 @@ def entros_consent_node(
     jwks: JwksKeySource | Mapping[str, object],
     approval_base_url: str = "https://approve.entros.io/consent",
     challenge_ttl_seconds: int = 300,
+    challenge_secret: bytes | None = None,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    dpop_jti_store: DpopJtiStore | None = None,
+    expected_session_id: str | None = None,
     action_extractor: Callable[[Mapping[str, object]], CanonicalAction | Mapping[str, object]] | None = None,
     interrupt_fn: Callable[[dict[str, object]], object] | None = None,
     jti_generator: Callable[[], str] | None = None,
@@ -422,14 +491,40 @@ def entros_consent_node(
         audience=audience,
         approval_base_url=approval_base_url,
         challenge_ttl_seconds=challenge_ttl_seconds,
+        challenge_secret=challenge_secret,
     )
 
     extract_action = action_extractor or _extract_action_default
     do_interrupt = interrupt_fn or _default_langgraph_interrupt
     gen_jti = jti_generator or (lambda: secrets.token_hex(32))
+    derived_secret = bytes(challenge_secret) if challenge_secret is not None else None
     now_fn = clock or (lambda: int(time.time()))
     pending_lock = threading.Lock()
     pending_challenges: dict[PendingChallengeKey, tuple[str, int]] = {}
+
+    def _peek_sync(jti: str) -> PermitNonceRecord | None:
+        peeked = nonce_store.peek(jti)
+        if inspect.isawaitable(peeked):
+            close = getattr(peeked, "close", None)
+            if callable(close):
+                close()
+            raise RuntimeError("Async PermitNonceStoreV2 requires entros_consent_node_async")
+        return peeked
+
+    def _register_sync(jti: str, expires_at: int, request_digest: str, now: int) -> None:
+        reg_res = nonce_store.register(
+            jti=jti,
+            expires_at=expires_at,
+            created_at=now,
+            request_digest=request_digest,
+            aud=audience,
+            policy_id=policy.policy_id,
+        )
+        if inspect.isawaitable(reg_res):
+            close = getattr(reg_res, "close", None)
+            if callable(close):
+                close()
+            raise RuntimeError("Async PermitNonceStoreV2 requires entros_consent_node_async")
 
     def _get_or_register_challenge(
         state: Mapping[str, object],
@@ -443,9 +538,7 @@ def entros_consent_node(
         with pending_lock:
             explicit_jti = _extract_state_challenge_jti(state)
             if explicit_jti is not None:
-                peeked = nonce_store.peek(explicit_jti)
-                if inspect.isawaitable(peeked):
-                    raise RuntimeError("Async PermitNonceStoreV2 requires entros_consent_node_async")
+                peeked = _peek_sync(explicit_jti)
                 if _matches_pending_record(
                     peeked,
                     request_digest=request_digest,
@@ -460,9 +553,9 @@ def entros_consent_node(
             cached = pending_challenges.get(key)
             if cached is not None:
                 cached_jti, cached_exp = cached
-                peeked = nonce_store.peek(cached_jti)
-                if inspect.isawaitable(peeked):
-                    raise RuntimeError("Async PermitNonceStoreV2 requires entros_consent_node_async")
+                if not require_registered_nonce:
+                    return cached_jti, cached_exp, key
+                peeked = _peek_sync(cached_jti)
                 if _matches_pending_record(
                     peeked,
                     request_digest=request_digest,
@@ -472,18 +565,65 @@ def entros_consent_node(
                 ):
                     return cached_jti, cached_exp, key
 
+            # Multi-worker and restart recovery: derive deterministic jti slots from the
+            # shared secret and correlation key so another worker recovers the same pending jti.
+            if (
+                derived_secret is not None
+                and jti_generator is None
+                and correlation_key != "default"
+                and require_registered_nonce
+            ):
+                for attempt in range(_MAX_DERIVED_JTI_ATTEMPTS):
+                    candidate_jti = _derive_deterministic_jti(
+                        secret=derived_secret,
+                        correlation_key=correlation_key,
+                        request_digest=request_digest,
+                        audience=audience,
+                        policy_id=policy.policy_id,
+                        attempt=attempt,
+                    )
+                    peeked = _peek_sync(candidate_jti)
+                    if _matches_pending_record(
+                        peeked,
+                        request_digest=request_digest,
+                        audience=audience,
+                        policy_id=policy.policy_id,
+                        now=now,
+                    ):
+                        assert peeked is not None
+                        _store_pending_challenge(
+                            pending_challenges, key, peeked.jti, peeked.expires_at, now
+                        )
+                        return peeked.jti, peeked.expires_at, key
+                    if peeked is None or (peeked.consumed_at is None and now >= peeked.expires_at):
+                        expires_at = now + effective_ttl
+                        try:
+                            _register_sync(candidate_jti, expires_at, request_digest, now)
+                            _store_pending_challenge(
+                                pending_challenges, key, candidate_jti, expires_at, now
+                            )
+                            return candidate_jti, expires_at, key
+                        except NonceStoreError as exc:
+                            if exc.code != "duplicate_nonce":
+                                raise
+                            raced = _peek_sync(candidate_jti)
+                            if _matches_pending_record(
+                                raced,
+                                request_digest=request_digest,
+                                audience=audience,
+                                policy_id=policy.policy_id,
+                                now=now,
+                            ):
+                                assert raced is not None
+                                _store_pending_challenge(
+                                    pending_challenges, key, raced.jti, raced.expires_at, now
+                                )
+                                return raced.jti, raced.expires_at, key
+
             jti = gen_jti()
             expires_at = now + effective_ttl
-            reg_res = nonce_store.register(
-                jti=jti,
-                expires_at=expires_at,
-                created_at=now,
-                request_digest=request_digest,
-                aud=audience,
-                policy_id=policy.policy_id,
-            )
-            if inspect.isawaitable(reg_res):
-                raise RuntimeError("Async PermitNonceStoreV2 requires entros_consent_node_async")
+            if require_registered_nonce:
+                _register_sync(jti, expires_at, request_digest, now)
             _store_pending_challenge(pending_challenges, key, jti, expires_at, now)
             return jti, expires_at, key
 
@@ -491,8 +631,8 @@ def entros_consent_node(
         state: Mapping[str, object],
         config: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
-        action = extract_action(state)
-        request_digest = hash_action_v2(action)
+        action_snapshot = _snapshot_action(extract_action(state))
+        request_digest = hash_action_v2(action_snapshot)
         now = now_fn()
         jti, expires_at, key = _get_or_register_challenge(state, config, request_digest, now)
 
@@ -525,10 +665,15 @@ def entros_consent_node(
             policy=policy,
             expected_audience=audience,
             jwks=jwks,
-            action=action,
+            action=action_snapshot,
+            expected_session_id=expected_session_id,
             now_seconds=now_fn,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
             webauthn_assertion=webauthn_input,
             dpop=dpop_input,
+            dpop_jti_store=dpop_jti_store,
             nonce_store=bound_store,
             require_registered_nonce=require_registered_nonce,
         )
@@ -536,6 +681,8 @@ def entros_consent_node(
             result=result,
             jti=jti,
             request_digest=request_digest,
+            action=action_snapshot,
+            audience=audience,
             key=key,
             pending_lock=pending_lock,
             pending_challenges=pending_challenges,
@@ -553,6 +700,12 @@ def entros_consent_node_async(
     jwks: JwksKeySource | Mapping[str, object],
     approval_base_url: str = "https://approve.entros.io/consent",
     challenge_ttl_seconds: int = 300,
+    challenge_secret: bytes | None = None,
+    voice_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    scitt_jwks: JwksKeySource | Mapping[str, object] | None = None,
+    revoked_kids: set[str] | frozenset[str] | None = None,
+    dpop_jti_store: DpopJtiStore | None = None,
+    expected_session_id: str | None = None,
     action_extractor: Callable[[Mapping[str, object]], CanonicalAction | Mapping[str, object]] | None = None,
     interrupt_fn: Callable[[dict[str, object]], object] | None = None,
     jti_generator: Callable[[], str] | None = None,
@@ -566,11 +719,13 @@ def entros_consent_node_async(
         audience=audience,
         approval_base_url=approval_base_url,
         challenge_ttl_seconds=challenge_ttl_seconds,
+        challenge_secret=challenge_secret,
     )
 
     extract_action = action_extractor or _extract_action_default
     do_interrupt = interrupt_fn or _default_langgraph_interrupt
     gen_jti = jti_generator or (lambda: secrets.token_hex(32))
+    derived_secret = bytes(challenge_secret) if challenge_secret is not None else None
     now_fn = clock or (lambda: int(time.time()))
     pending_lock = threading.Lock()
     pending_challenges: dict[PendingChallengeKey, tuple[str, int]] = {}
@@ -592,6 +747,18 @@ def entros_consent_node_async(
         if inspect.isawaitable(maybe_record):
             return await maybe_record
         return maybe_record
+
+    async def _register_async(jti: str, expires_at: int, request_digest: str, now: int) -> None:
+        reg_res = nonce_store.register(
+            jti=jti,
+            expires_at=expires_at,
+            created_at=now,
+            request_digest=request_digest,
+            aud=audience,
+            policy_id=policy.policy_id,
+        )
+        if inspect.isawaitable(reg_res):
+            await reg_res
 
     async def _get_or_register_challenge(
         state: Mapping[str, object],
@@ -622,6 +789,8 @@ def entros_consent_node_async(
 
             if cached is not None:
                 cached_jti, cached_exp = cached
+                if not require_registered_nonce:
+                    return cached_jti, cached_exp, key
                 peeked = await _peek_async(cached_jti)
                 if _matches_pending_record(
                     peeked,
@@ -632,18 +801,66 @@ def entros_consent_node_async(
                 ):
                     return cached_jti, cached_exp, key
 
+            if (
+                derived_secret is not None
+                and jti_generator is None
+                and correlation_key != "default"
+                and require_registered_nonce
+            ):
+                for attempt in range(_MAX_DERIVED_JTI_ATTEMPTS):
+                    candidate_jti = _derive_deterministic_jti(
+                        secret=derived_secret,
+                        correlation_key=correlation_key,
+                        request_digest=request_digest,
+                        audience=audience,
+                        policy_id=policy.policy_id,
+                        attempt=attempt,
+                    )
+                    peeked = await _peek_async(candidate_jti)
+                    if _matches_pending_record(
+                        peeked,
+                        request_digest=request_digest,
+                        audience=audience,
+                        policy_id=policy.policy_id,
+                        now=now,
+                    ):
+                        assert peeked is not None
+                        with pending_lock:
+                            _store_pending_challenge(
+                                pending_challenges, key, peeked.jti, peeked.expires_at, now
+                            )
+                        return peeked.jti, peeked.expires_at, key
+                    if peeked is None or (peeked.consumed_at is None and now >= peeked.expires_at):
+                        expires_at = now + effective_ttl
+                        try:
+                            await _register_async(candidate_jti, expires_at, request_digest, now)
+                            with pending_lock:
+                                _store_pending_challenge(
+                                    pending_challenges, key, candidate_jti, expires_at, now
+                                )
+                            return candidate_jti, expires_at, key
+                        except NonceStoreError as exc:
+                            if exc.code != "duplicate_nonce":
+                                raise
+                            raced = await _peek_async(candidate_jti)
+                            if _matches_pending_record(
+                                raced,
+                                request_digest=request_digest,
+                                audience=audience,
+                                policy_id=policy.policy_id,
+                                now=now,
+                            ):
+                                assert raced is not None
+                                with pending_lock:
+                                    _store_pending_challenge(
+                                        pending_challenges, key, raced.jti, raced.expires_at, now
+                                    )
+                                return raced.jti, raced.expires_at, key
+
             jti = gen_jti()
             expires_at = now + effective_ttl
-            reg_res = nonce_store.register(
-                jti=jti,
-                expires_at=expires_at,
-                created_at=now,
-                request_digest=request_digest,
-                aud=audience,
-                policy_id=policy.policy_id,
-            )
-            if inspect.isawaitable(reg_res):
-                await reg_res
+            if require_registered_nonce:
+                await _register_async(jti, expires_at, request_digest, now)
             with pending_lock:
                 _store_pending_challenge(pending_challenges, key, jti, expires_at, now)
             return jti, expires_at, key
@@ -652,8 +869,8 @@ def entros_consent_node_async(
         state: Mapping[str, object],
         config: Mapping[str, object] | None = None,
     ) -> dict[str, object]:
-        action = extract_action(state)
-        request_digest = hash_action_v2(action)
+        action_snapshot = _snapshot_action(extract_action(state))
+        request_digest = hash_action_v2(action_snapshot)
         now = now_fn()
         jti, expires_at, key = await _get_or_register_challenge(state, config, request_digest, now)
 
@@ -688,10 +905,15 @@ def entros_consent_node_async(
             policy=policy,
             expected_audience=audience,
             jwks=jwks,
-            action=action,
+            action=action_snapshot,
+            expected_session_id=expected_session_id,
             now_seconds=now_fn,
+            voice_jwks=voice_jwks,
+            scitt_jwks=scitt_jwks,
+            revoked_kids=revoked_kids,
             webauthn_assertion=webauthn_input,
             dpop=dpop_input,
+            dpop_jti_store=dpop_jti_store,
             nonce_store=bound_store,
             require_registered_nonce=require_registered_nonce,
         )
@@ -699,6 +921,8 @@ def entros_consent_node_async(
             result=result,
             jti=jti,
             request_digest=request_digest,
+            action=action_snapshot,
+            audience=audience,
             key=key,
             pending_lock=pending_lock,
             pending_challenges=pending_challenges,

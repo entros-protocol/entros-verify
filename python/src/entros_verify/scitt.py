@@ -340,6 +340,9 @@ def verify_scitt_receipt(
     revoked_kids: set[str] | frozenset[str] | None = None,
     expected_jti: str | None = None,
     expected_decision: Literal["allow", "deny"] | None = None,
+    expected_request_digest: str | None = None,
+    expected_policy_id: str | None = None,
+    expected_aud: str | None = None,
 ) -> ScittReceiptResult:
     """Synchronously verify an IETF SCITT COSE_Sign1 receipt and its Merkle inclusion proof."""
     (
@@ -357,6 +360,14 @@ def verify_scitt_receipt(
         raise ScittVerificationError("SCITT receipt jti does not match expected_jti")
     if expected_decision is not None and payload.decision != expected_decision:
         raise ScittVerificationError("SCITT receipt decision does not match expected_decision")
+    if expected_request_digest is not None and payload.request_digest != expected_request_digest:
+        raise ScittVerificationError(
+            "SCITT receipt request_digest does not match expected_request_digest"
+        )
+    if expected_policy_id is not None and payload.policy_id != expected_policy_id:
+        raise ScittVerificationError("SCITT receipt policy_id does not match expected_policy_id")
+    if expected_aud is not None and payload.aud != expected_aud:
+        raise ScittVerificationError("SCITT receipt aud does not match expected_aud")
 
     source = as_jwks_source(jwks, revoked_kids=revoked_kids)
     lookup = source.get_key(kid)
@@ -383,6 +394,9 @@ async def verify_scitt_receipt_async(
     revoked_kids: set[str] | frozenset[str] | None = None,
     expected_jti: str | None = None,
     expected_decision: Literal["allow", "deny"] | None = None,
+    expected_request_digest: str | None = None,
+    expected_policy_id: str | None = None,
+    expected_aud: str | None = None,
 ) -> ScittReceiptResult:
     """Asynchronously verify an IETF SCITT COSE_Sign1 receipt and its Merkle inclusion proof."""
     (
@@ -400,6 +414,14 @@ async def verify_scitt_receipt_async(
         raise ScittVerificationError("SCITT receipt jti does not match expected_jti")
     if expected_decision is not None and payload.decision != expected_decision:
         raise ScittVerificationError("SCITT receipt decision does not match expected_decision")
+    if expected_request_digest is not None and payload.request_digest != expected_request_digest:
+        raise ScittVerificationError(
+            "SCITT receipt request_digest does not match expected_request_digest"
+        )
+    if expected_policy_id is not None and payload.policy_id != expected_policy_id:
+        raise ScittVerificationError("SCITT receipt policy_id does not match expected_policy_id")
+    if expected_aud is not None and payload.aud != expected_aud:
+        raise ScittVerificationError("SCITT receipt aud does not match expected_aud")
 
     source = as_jwks_source(jwks, revoked_kids=revoked_kids)
     lookup = await source.get_key_async(kid)

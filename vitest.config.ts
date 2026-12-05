@@ -6,13 +6,24 @@ const rootDir = dirname(fileURLToPath(import.meta.url));
 
 export default defineConfig({
   resolve: {
-    alias: {
-      "@noble/curves/ed25519": resolve(
-        rootDir,
-        "src/compat/noble-ed25519-v1.ts",
-      ),
-      "@noble/hashes/sha2": "@noble/hashes/sha2.js",
-    },
+    alias: [
+      {
+        find: "@noble/curves/ed25519",
+        replacement: resolve(rootDir, "src/compat/noble-ed25519-v1.ts"),
+      },
+      {
+        find: "@noble/hashes/sha2",
+        replacement: "@noble/hashes/sha2.js",
+      },
+      {
+        find: /^@entros\/verify\/permit$/,
+        replacement: resolve(rootDir, "src/permit/index.ts"),
+      },
+      {
+        find: /^@entros\/verify$/,
+        replacement: resolve(rootDir, "src/index.ts"),
+      },
+    ],
   },
   test: {
     globals: true,

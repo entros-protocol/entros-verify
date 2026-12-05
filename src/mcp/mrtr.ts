@@ -31,10 +31,10 @@ import {
   type JwksSource,
   type PermitNonceStoreV2,
   type PolicyV2,
+  type VerifyAgentPermitV2Input,
   type VerifyAgentPermitV2Result,
   type WebAuthnVerifyOptions,
 } from "../permit/types";
-import { createInMemoryPermitNonceStoreV2 } from "./nonce-store-v2";
 
 const MRTR_STATE_DOMAIN = "Entros-MCP-MRTR-State-v2";
 const DEFAULT_MRTR_APPROVAL_BASE_URL = "https://approve.entros.io/step-up";
@@ -73,11 +73,16 @@ export interface McpInputRequiredResult {
 
 export interface MrtrInputResponseItem {
   elicitationId?: string;
+  elicitation_id?: string;
   permitJws?: string;
   permit_jws?: string;
+  permit?: string;
+  entros_permit?: string;
   content?: {
     permit_jws?: string;
     permitJws?: string;
+    permit?: string;
+    entros_permit?: string;
   };
 }
 
@@ -100,8 +105,8 @@ export interface StatelessMcpApprovalGateConfig {
   approvalBaseUrl?: string;
   /** Default challenge lifetime in seconds (30..900). Default 300. */
   lifetimeSeconds?: number;
-  /** Atomic post-precheck nonce store. Defaults to `InMemoryPermitNonceStoreV2`. */
-  nonceStore?: PermitNonceStoreV2;
+  /** Required atomic post-precheck nonce store (use a shared store across replicas, or `createInMemoryPermitNonceStoreV2()` explicitly for single-process local dev). */
+  nonceStore: PermitNonceStoreV2;
   /** When true, requires `nonceStore.register()` before settlement. Default false for stateless replicas. */
   requireRegisteredNonce?: boolean;
   /** Optional clock returning Unix seconds. */
@@ -251,17 +256,23 @@ function extractPermitJws(
   for (const item of items) {
     if (!isPlainRecord(item)) continue;
     const candidate = item as MrtrInputResponseItem;
+    const itemElicitation =
+      candidate.elicitationId ?? candidate.elicitation_id;
     if (
-      candidate.elicitationId !== undefined &&
-      candidate.elicitationId !== expectedElicitationId
+      itemElicitation !== undefined &&
+      itemElicitation !== expectedElicitationId
     ) {
       continue;
     }
     const token =
       candidate.permitJws ??
       candidate.permit_jws ??
+      candidate.permit ??
+      candidate.entros_permit ??
       candidate.content?.permit_jws ??
-      candidate.content?.permitJws;
+      candidate.content?.permitJws ??
+      candidate.content?.permit ??
+      candidate.content?.entros_permit;
     if (typeof token === "string" && token.length > 0) {
       return token;
     }
@@ -296,7 +307,12 @@ export function createStatelessMcpApprovalGate(
   ) {
     throw new Error("MCP gate lifetimeSeconds must be between 30 and 900");
   }
-  const nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+  if (!config.nonceStore || typeof config.nonceStore.consume !== "function") {
+    throw new Error(
+      "MCP gate requires an explicit atomic nonceStore (pass a shared store across replicas, or createInMemoryPermitNonceStoreV2() for single-process local runs)",
+    );
+  }
+  const nonceStore = config.nonceStore;
 
   return {
     nonceStore,
@@ -396,7 +412,7 @@ export function createStatelessMcpApprovalGate(
       action: CanonicalActionV2Input;
       requestState: string;
       inputResponses: unknown;
-      dpop?: { proof: string; htm: string; htu: string; maxAgeSeconds?: number };
+      dpop?: VerifyAgentPermitV2Input["dpop"];
       webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
       nowSeconds?: number | (() => number);
     }): Promise<VerifyAgentPermitV2Result> {

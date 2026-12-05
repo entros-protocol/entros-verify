@@ -20,6 +20,7 @@ import type {
   PermitActorV2,
   PermitNonceStoreV2,
   PolicyV2,
+  VerifyAgentPermitV2Input,
   VerifyAgentPermitV2Result,
   VoiceLivenessVerdictClaims,
   WebAuthnVerifyOptions,
@@ -34,7 +35,18 @@ import {
   type McpInputRequiredResult,
   type StatelessMcpApprovalGateConfig,
 } from "./mrtr";
-import { createInMemoryPermitNonceStoreV2 } from "./nonce-store-v2";
+
+function assertNonceStore(
+  nonceStore: PermitNonceStoreV2 | undefined,
+  caller: string,
+): PermitNonceStoreV2 {
+  if (!nonceStore || typeof nonceStore.consume !== "function") {
+    throw new Error(
+      `${caller} requires an explicit atomic nonceStore (pass a shared store across replicas, or createInMemoryPermitNonceStoreV2() for single-process local runs)`,
+    );
+  }
+  return nonceStore;
+}
 
 function parseOpenAiToolArgs(raw: unknown): Record<string, unknown> | null {
   if (typeof raw !== "string" || raw.length === 0) return null;
@@ -138,12 +150,16 @@ export async function settleOpenAiMcpApprovalV2(input: {
   voiceJwks?: JwksSource;
   scittJwks?: JwksSource;
   revokedKids?: ReadonlySet<string> | readonly string[];
-  nonceStore?: PermitNonceStoreV2;
+  nonceStore: PermitNonceStoreV2;
   requireRegisteredNonce?: boolean;
-  dpop?: { proof: string; htm: string; htu: string; maxAgeSeconds?: number };
+  dpop?: VerifyAgentPermitV2Input["dpop"];
   webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
   nowSeconds?: number | (() => number);
 }): Promise<OpenAiMcpApprovalV2SettlementEnvelope> {
+  const nonceStore = assertNonceStore(
+    input.nonceStore,
+    "settleOpenAiMcpApprovalV2",
+  );
   const requestId =
     isPlainRecord(input.approvalRequest) &&
     typeof input.approvalRequest.id === "string"
@@ -194,7 +210,7 @@ export async function settleOpenAiMcpApprovalV2(input: {
     voiceJwks: input.voiceJwks,
     scittJwks: input.scittJwks,
     revokedKids: input.revokedKids,
-    nonceStore: input.nonceStore,
+    nonceStore,
     requireRegisteredNonce: input.requireRegisteredNonce,
     dpop: input.dpop,
     webauthn: input.webauthn,
@@ -231,27 +247,30 @@ export interface VercelToolApprovalGateConfig {
   voiceJwks?: JwksSource;
   scittJwks?: JwksSource;
   revokedKids?: ReadonlySet<string> | readonly string[];
-  nonceStore?: PermitNonceStoreV2;
+  nonceStore: PermitNonceStoreV2;
   requireRegisteredNonce?: boolean;
   nowSeconds?: number | (() => number);
 }
 
 /**
  * Creates a Vercel AI SDK tool-approval gate targeting `toolApproval: "user-approval"`.
- * Verifies a single-use `Entros-Agent-Permit-v2` bound to the exact tool arguments
- * before invoking the underlying tool handler.
+ * Verifies a single-use `Entros-Agent-Permit-v2` bound to a frozen snapshot of the
+ * exact tool arguments before invoking the underlying tool handler.
  */
 export function createVercelToolApprovalGate(
   config: VercelToolApprovalGateConfig,
 ) {
-  const nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+  const nonceStore = assertNonceStore(
+    config.nonceStore,
+    "createVercelToolApprovalGate",
+  );
 
   async function verifyToolApproval(input: {
     server: string;
     tool: string;
     arguments: Record<string, unknown>;
     permitJws: string;
-    dpop?: { proof: string; htm: string; htu: string; maxAgeSeconds?: number };
+    dpop?: VerifyAgentPermitV2Input["dpop"];
     webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
     nowSeconds?: number | (() => number);
   }): Promise<VerifyAgentPermitV2Result> {
@@ -305,7 +324,7 @@ export function createVercelToolApprovalGate(
           args: TArgs,
           approval: {
             permitJws: string;
-            dpop?: { proof: string; htm: string; htu: string };
+            dpop?: VerifyAgentPermitV2Input["dpop"];
             webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
             nowSeconds?: number | (() => number);
           },
@@ -313,10 +332,27 @@ export function createVercelToolApprovalGate(
           | { ok: true; result: TResult; verification: Extract<VerifyAgentPermitV2Result, { decision: "allow" }> }
           | { ok: false; verification: Exclude<VerifyAgentPermitV2Result, { decision: "allow" }> }
         > => {
+          // Freeze arguments before awaiting verification so concurrent mutations
+          // cannot change the payload dispatched to toolDef.execute.
+          let frozenArgs: TArgs;
+          try {
+            frozenArgs = structuredClone(args);
+          } catch {
+            return {
+              ok: false,
+              verification: {
+                decision: "deny",
+                reason: "request_digest_mismatch",
+                detail: "Tool arguments could not be snapshotted before verification",
+                permit: null,
+                evaluatedAt: Math.floor(Date.now() / 1000),
+              },
+            };
+          }
           const verification = await verifyToolApproval({
             server: toolDef.server,
             tool: toolDef.tool,
-            arguments: args,
+            arguments: frozenArgs,
             permitJws: approval.permitJws,
             dpop: approval.dpop,
             webauthn: approval.webauthn,
@@ -325,7 +361,9 @@ export function createVercelToolApprovalGate(
           if (verification.decision !== "allow") {
             return { ok: false, verification };
           }
-          const result = await toolDef.execute(args, { permit: verification });
+          const result = await toolDef.execute(frozenArgs, {
+            permit: verification,
+          });
           return { ok: true, result, verification };
         },
       };
@@ -343,7 +381,7 @@ export interface VoiceWebhookGuardConfig {
   voiceJwks?: JwksSource;
   scittJwks?: JwksSource;
   revokedKids?: ReadonlySet<string> | readonly string[];
-  nonceStore?: PermitNonceStoreV2;
+  nonceStore: PermitNonceStoreV2;
   requireRegisteredNonce?: boolean;
   /** Optional Permit API client to trigger `POST /v1/permits/step-up` automatically. */
   permitClient?: PermitApiClient;
@@ -395,11 +433,15 @@ export async function evaluateVoiceWebhookToolGuard(
     voiceVerdictJws?: string;
     sub?: string;
     actor?: PermitActorV2;
-    dpop?: { proof: string; htm: string; htu: string };
+    dpop?: VerifyAgentPermitV2Input["dpop"];
     webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
     nowSeconds?: number | (() => number);
   },
 ): Promise<VoiceWebhookGuardResult> {
+  const nonceStore = assertNonceStore(
+    config.nonceStore,
+    "evaluateVoiceWebhookToolGuard",
+  );
   const action: CanonicalActionV2Input = {
     kind: "voice.tool_call",
     server: config.server,
@@ -431,7 +473,7 @@ export async function evaluateVoiceWebhookToolGuard(
       voiceJwks: config.voiceJwks,
       scittJwks: config.scittJwks,
       revokedKids: config.revokedKids,
-      nonceStore: config.nonceStore,
+      nonceStore,
       requireRegisteredNonce: config.requireRegisteredNonce,
       dpop: call.dpop,
       webauthn: call.webauthn,
@@ -674,7 +716,10 @@ export async function evaluateVoiceWebhookToolGuard(
  * or `Entros-Agent-Permit-v2` and routing uncertain audio to Passkey step-up.
  */
 export function createLiveKitToolGuard(config: VoiceWebhookGuardConfig) {
-  const nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+  const nonceStore = assertNonceStore(
+    config.nonceStore,
+    "createLiveKitToolGuard",
+  );
   const effectiveConfig = { ...config, nonceStore };
   return {
     nonceStore,
@@ -688,6 +733,8 @@ export function createLiveKitToolGuard(config: VoiceWebhookGuardConfig) {
       voiceVerdictJws?: string;
       sub?: string;
       actor?: PermitActorV2;
+      dpop?: VerifyAgentPermitV2Input["dpop"];
+      webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
       nowSeconds?: number | (() => number);
     }): Promise<VoiceWebhookGuardResult> {
       const sessionId =
@@ -700,6 +747,8 @@ export function createLiveKitToolGuard(config: VoiceWebhookGuardConfig) {
         voiceVerdictJws: payload.voiceVerdictJws,
         sub: payload.sub,
         actor: payload.actor,
+        dpop: payload.dpop,
+        webauthn: payload.webauthn,
         nowSeconds: payload.nowSeconds,
       });
     },
@@ -723,7 +772,10 @@ export interface VapiToolCallWebhookPayload {
  * checking voice liveness or `AgentPermit` v2, and routing step-up when needed.
  */
 export function createVapiWebhookGuard(config: VoiceWebhookGuardConfig) {
-  const nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+  const nonceStore = assertNonceStore(
+    config.nonceStore,
+    "createVapiWebhookGuard",
+  );
   const effectiveConfig = { ...config, nonceStore };
   return {
     nonceStore,
@@ -731,6 +783,11 @@ export function createVapiWebhookGuard(config: VoiceWebhookGuardConfig) {
       payload: VapiToolCallWebhookPayload;
       voiceVerdictJws?: string;
       permitsByToolCallId?: Record<string, string>;
+      dpopByToolCallId?: Record<string, VerifyAgentPermitV2Input["dpop"]>;
+      webauthnByToolCallId?: Record<
+        string,
+        Omit<WebAuthnVerifyOptions, "expectedChallenge">
+      >;
       sub?: string;
       actor?: PermitActorV2;
       nowSeconds?: number | (() => number);
@@ -769,6 +826,8 @@ export function createVapiWebhookGuard(config: VoiceWebhookGuardConfig) {
           voiceVerdictJws: input.voiceVerdictJws,
           sub: input.sub,
           actor: input.actor,
+          dpop: input.dpopByToolCallId?.[item.id],
+          webauthn: input.webauthnByToolCallId?.[item.id],
           nowSeconds: input.nowSeconds,
         });
         results.push({ toolCallId: item.id, result: res });
@@ -789,7 +848,10 @@ export interface RetellToolWebhookPayload {
  * liveness or `AgentPermit` v2 and triggering Passkey step-up on abstention.
  */
 export function createRetellWebhookGuard(config: VoiceWebhookGuardConfig) {
-  const nonceStore = config.nonceStore ?? createInMemoryPermitNonceStoreV2();
+  const nonceStore = assertNonceStore(
+    config.nonceStore,
+    "createRetellWebhookGuard",
+  );
   const effectiveConfig = { ...config, nonceStore };
   return {
     nonceStore,
@@ -799,6 +861,8 @@ export function createRetellWebhookGuard(config: VoiceWebhookGuardConfig) {
       permitJws?: string;
       sub?: string;
       actor?: PermitActorV2;
+      dpop?: VerifyAgentPermitV2Input["dpop"];
+      webauthn?: Omit<WebAuthnVerifyOptions, "expectedChallenge">;
       nowSeconds?: number | (() => number);
     }): Promise<VoiceWebhookGuardResult> {
       const sessionId = input.payload?.call?.call_id ?? "";
@@ -822,6 +886,8 @@ export function createRetellWebhookGuard(config: VoiceWebhookGuardConfig) {
         voiceVerdictJws: input.voiceVerdictJws,
         sub: input.sub,
         actor: input.actor,
+        dpop: input.dpop,
+        webauthn: input.webauthn,
         nowSeconds: input.nowSeconds,
       });
     },

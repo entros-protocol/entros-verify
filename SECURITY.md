@@ -33,7 +33,7 @@ you ask us not to.
 ## Supported scope
 
 Report issues in the published TypeScript SDK and the maintained Solana devnet interfaces.
-The TypeScript and Python firewall SDK source on `develop` is also in scope.
+The unpublished TypeScript and Python firewall SDK source in this repository is also in scope.
 Include the installed version or source commit, the affected interface, and the behavior you observed.
 
 For a third-party package issue, contact the affected package maintainer.

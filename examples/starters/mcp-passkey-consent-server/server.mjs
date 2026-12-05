@@ -1,9 +1,13 @@
 import { createPublicKey, randomBytes } from "node:crypto";
 import { once } from "node:events";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { hashActionV2 } from "@entros/verify/permit";
 import { startLocalRuntime } from "../local-runtime.mjs";
+import { startStandaloneRuntime } from "../standalone-runtime.mjs";
 
 const port = 3219;
 const host = `localhost:${port}`;
@@ -41,7 +45,31 @@ const assets = new Map([
   ["/browser.js", ["text/javascript; charset=utf-8", script]],
   ["/style.css", ["text/css; charset=utf-8", style]],
 ]);
-const runtime = await startLocalRuntime();
+async function selectRuntime() {
+  const mode = process.argv.includes("--standalone")
+    ? "standalone"
+    : (process.env.ENTROS_PASSKEY_RUNTIME ?? "auto").trim().toLowerCase();
+  if (mode === "standalone") {
+    return startStandaloneRuntime({ issuerUri: `http://127.0.0.1:${port}` });
+  }
+  const defaultValidation = fileURLToPath(
+    new URL("../../../../entros-validation/", import.meta.url),
+  );
+  const checkout = resolve(process.env.ENTROS_VALIDATION_DIR ?? defaultValidation);
+  const binaryPath = join(checkout, "target/debug/entros-firewall-api");
+  if (mode === "firewall-api" || existsSync(binaryPath)) {
+    const rt = await startLocalRuntime();
+    return { ...rt, mode: "firewall-api" };
+  }
+  if (mode !== "auto") {
+    throw new Error(
+      `Unsupported ENTROS_PASSKEY_RUNTIME '${mode}' (expected 'auto', 'standalone', or 'firewall-api')`,
+    );
+  }
+  return startStandaloneRuntime({ issuerUri: `http://127.0.0.1:${port}` });
+}
+
+const runtime = await selectRuntime();
 const { client } = runtime;
 const csrf = randomBytes(32).toString("base64url");
 const enrollmentChallenge = randomBytes(32).toString("base64url");
@@ -242,7 +270,11 @@ try {
   await runtime.stop();
   throw error;
 }
-console.log(`Passkey preview at ${origin}`);
+console.log(
+  runtime.mode === "standalone"
+    ? `Passkey preview at ${origin} (standalone ephemeral runtime, no external checkout required)`
+    : `Passkey preview at ${origin} (local firewall API runtime)`,
+);
 
 async function stop() {
   server.close();

@@ -191,7 +191,7 @@ class JwksCache:
         self._jwks_url = jwks_url
         self._ttl_seconds = ttl_seconds
         self._negative_cache_seconds = negative_cache_seconds
-        self._revoked_kids = frozenset(revoked_kids or ())
+        self._revoked_kids: set[str] = set(revoked_kids or ())
         self._timeout_seconds = timeout_seconds
         self._clock = clock or time.monotonic
         self._sync_transport = sync_transport
@@ -209,6 +209,21 @@ class JwksCache:
         self._loaded_at: float | None = None
         self._last_refresh_attempt_at: float | None = None
         self._negative_cache: dict[str, float] = {}
+
+    def invalidate(self) -> None:
+        """Clear cached JWKS entries and negative cache so the next lookup refreshes."""
+        with self._lock:
+            self._keys = {}
+            self._loaded_at = None
+            self._last_refresh_attempt_at = None
+            self._negative_cache.clear()
+
+    def revoke_kid(self, kid: str) -> None:
+        """Immediately mark a key identifier as revoked in this cache instance."""
+        if not isinstance(kid, str) or not kid.strip():
+            raise ValueError("kid must be a non-empty string")
+        with self._lock:
+            self._revoked_kids.add(kid)
 
     def close(self) -> None:
         """Close the pooled synchronous HTTP client if initialized."""

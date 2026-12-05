@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from entros_verify import (
     AGENT_PERMIT_TYP,
     VOICE_VERDICT_TYP,
+    InMemoryPermitNonceStoreV2,
     JwksCache,
     JwksUnavailableError,
     PolicyV2,
@@ -292,6 +293,7 @@ async def test_caller_revoked_kids_enforced_for_static_provider_and_jwks_cache()
         jwks=static_provider,
         now_seconds=now,
         revoked_kids={"unrelated-kid"},
+        nonce_store=InMemoryPermitNonceStoreV2(),
     ).ok
     assert verify_voice_liveness_verdict(
         voice_jws,
@@ -509,3 +511,32 @@ async def test_jwks_cache_stale_key_fix_no_starvation_revoked_dup_and_async_erro
         )
         assert all(isinstance(r, JwksUnavailableError) for r in results)
         assert async_fetches[0] == 1
+
+
+def test_jwks_cache_invalidate_and_revoke_kid() -> None:
+    k1 = Ed25519PrivateKey.generate()
+    k2 = Ed25519PrivateKey.generate()
+    fetches = [0]
+    keys: list[dict[str, object]] = [_ed25519_jwk(k1, "k1")]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        fetches[0] += 1
+        return httpx.Response(200, json={"keys": list(keys)})
+
+    cache = JwksCache(
+        "https://api.entros.io/.well-known/jwks.json",
+        clock=lambda: 1000.0,
+        sync_transport=httpx.MockTransport(_handler),
+    )
+    assert cache.get_key("k1").status == "found"
+    assert fetches[0] == 1
+
+    keys.append(_ed25519_jwk(k2, "k2"))
+    cache.invalidate()
+    assert cache.get_key("k2").status == "found"
+    assert fetches[0] == 2
+
+    cache.revoke_kid("k1")
+    assert cache.get_key("k1").status == "revoked"
+    assert fetches[0] == 2
+    cache.close()

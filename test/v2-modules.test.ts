@@ -13,7 +13,12 @@ import {
   isPassiveBrowserSignalEnvelope,
   PASSIVE_BROWSER_RISK_TIER,
 } from "../src/browser-signals";
-import { createEntrosClient, evaluatePolicyV2 } from "../src/index";
+import {
+  createEntrosClient,
+  createInMemoryPermitNonceStoreV2,
+  evaluatePolicyV2,
+  inspectAgentPermitV2,
+} from "../src/index";
 import {
   createLiveKitToolGuard,
   createRetellWebhookGuard,
@@ -514,6 +519,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       policy: scenario.policy,
       jwks: policyVectors.jwks,
       stateSecret: secret,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: scenario.now_seconds,
     });
     expect(envelope.inputRequired.resultType).toBe("input_required");
@@ -524,6 +530,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       policy: scenario.policy,
       expectedAudience: scenario.expected_audience,
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       dpop: {
         proof: scenario.dpop_proof,
         htm: scenario.dpop_htm,
@@ -541,6 +548,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       audience: scenario.expected_audience,
       policy: scenario.policy,
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: scenario.now_seconds,
     });
     expect(vercelGate.toolApproval).toBe("user-approval");
@@ -598,6 +606,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       audience: scenario.expected_audience,
       policy: voiceOnlyPolicy,
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       permitClient,
       nowSeconds: scenario.now_seconds,
     });
@@ -622,6 +631,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       audience: scenario.expected_audience,
       policy: voiceOnlyPolicy,
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: scenario.now_seconds,
     });
     const vapiRes = await vapiGuard.guardWebhook({
@@ -644,6 +654,7 @@ describe("MCP 2026-07-28 MRTR, SEP-1036, HTTP 403, OpenAI v2, Vercel toolApprova
       audience: scenario.expected_audience,
       policy: voiceOnlyPolicy,
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: scenario.now_seconds,
     });
     const retellRes = await retellGuard.guardWebhook({
@@ -723,6 +734,7 @@ describe("Browser signals, EntrosClient, and React EntrosPasskeyApprove", () => 
     const client = createEntrosClient({
       baseUrl: "https://api.entros.io",
       jwks: policyVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: () => scenario.now_seconds,
     });
 
@@ -1297,6 +1309,7 @@ describe("Security hardening regressions (crypto, DPoP, SCITT, WebAuthn, JWKS, v
           policy: policyVectors.concurrent_replay_scenario.policy,
           jwks: policyVectors.jwks,
           stateSecret: "0123456789abcdef0123456789abcdef",
+          nonceStore: createInMemoryPermitNonceStoreV2(),
         },
       ),
     ).rejects.toThrow(/JSON object/);
@@ -1355,6 +1368,7 @@ describe("Security hardening regressions (crypto, DPoP, SCITT, WebAuthn, JWKS, v
       audience: "https://mcp.example.com/tools",
       policy: guardPolicy,
       jwks: guardJwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: guardNow,
     });
     const wrongSessionRes = await lkGuard.guardToolCall({
@@ -1657,6 +1671,7 @@ describe("Security hardening regressions (crypto, DPoP, SCITT, WebAuthn, JWKS, v
       action,
       jwks,
       nowSeconds: now,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       dpop: {
         proof: dpopProof,
         htm: "POST",
@@ -1995,6 +2010,7 @@ describe("Security hardening regressions (crypto, DPoP, SCITT, WebAuthn, JWKS, v
       audience: "https://mcp.example.com/tools",
       policy: strictVoicePolicy,
       jwks: jwsVectors.jwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
       nowSeconds: jwsVectors.now_seconds,
     });
     const lowLlrStepUp = await lkStrictGuard.guardToolCall({
@@ -2117,5 +2133,180 @@ describe("Security hardening regressions (crypto, DPoP, SCITT, WebAuthn, JWKS, v
       onError: (err) => startErrors.push(err.code),
     });
     expect(startErrors).toEqual(["stream_error"]);
+  });
+
+  it("enforces explicit nonceStore on execution paths, supports read-only inspection, freezes Vercel tool args, and exposes JwksCache invalidation/revocation", async () => {
+    const scenario = policyVectors.concurrent_replay_scenario;
+
+    // 1. verifyAgentPermitV2 fails closed without nonceStore while inspectAgentPermitV2 succeeds without side effects.
+    const missingStoreRes = await verifyAgentPermitV2({
+      permitJws: scenario.permit_jws,
+      policy: scenario.policy,
+      expectedAudience: scenario.expected_audience,
+      action: scenario.action,
+      jwks: policyVectors.jwks,
+      nowSeconds: scenario.now_seconds,
+      dpop: {
+        proof: scenario.dpop_proof,
+        htm: scenario.dpop_htm,
+        htu: scenario.dpop_htu,
+      },
+    });
+    expect(missingStoreRes.decision).toBe("unavailable");
+    expect(missingStoreRes.reason).toBe("state_unavailable");
+
+    const inspected = await inspectAgentPermitV2({
+      permitJws: scenario.permit_jws,
+      policy: scenario.policy,
+      expectedAudience: scenario.expected_audience,
+      action: scenario.action,
+      jwks: policyVectors.jwks,
+      nowSeconds: scenario.now_seconds,
+      dpop: {
+        proof: scenario.dpop_proof,
+        htm: scenario.dpop_htm,
+        htu: scenario.dpop_htu,
+      },
+    });
+    expect(inspected.decision).toBe("allow");
+
+    // 2. EntrosClient without nonceStore fails closed on verifyAgentPermitV2 but supports inspectAgentPermitV2.
+    const bareClient = createEntrosClient({
+      baseUrl: "https://api.entros.io",
+      jwks: policyVectors.jwks,
+      nowSeconds: () => scenario.now_seconds,
+    });
+    expect(bareClient.nonceStore).toBeUndefined();
+    const clientFailClosed = await bareClient.verifyAgentPermitV2({
+      permitJws: scenario.permit_jws,
+      policy: scenario.policy,
+      expectedAudience: scenario.expected_audience,
+      action: scenario.action,
+      dpop: {
+        proof: scenario.dpop_proof,
+        htm: scenario.dpop_htm,
+        htu: scenario.dpop_htu,
+      },
+    });
+    expect(clientFailClosed.decision).toBe("unavailable");
+    const clientInspected = await bareClient.inspectAgentPermitV2({
+      permitJws: scenario.permit_jws,
+      policy: scenario.policy,
+      expectedAudience: scenario.expected_audience,
+      action: scenario.action,
+      dpop: {
+        proof: scenario.dpop_proof,
+        htm: scenario.dpop_htm,
+        htu: scenario.dpop_htu,
+      },
+    });
+    expect(clientInspected.decision).toBe("allow");
+
+    // 3. Execution adapter factories throw when JS callers omit nonceStore.
+    const missingCfg = {
+      audience: scenario.expected_audience,
+      policy: scenario.policy,
+      jwks: policyVectors.jwks,
+      stateSecret: "0123456789abcdef0123456789abcdef",
+    } as unknown as Parameters<typeof createStatelessMcpApprovalGate>[0];
+    expect(() => createStatelessMcpApprovalGate(missingCfg)).toThrow(/nonceStore/);
+    expect(() =>
+      createVercelToolApprovalGate(
+        missingCfg as unknown as Parameters<typeof createVercelToolApprovalGate>[0],
+      ),
+    ).toThrow(/nonceStore/);
+    expect(() =>
+      createLiveKitToolGuard({
+        server: "voice-banking",
+        ...missingCfg,
+      } as unknown as Parameters<typeof createLiveKitToolGuard>[0]),
+    ).toThrow(/nonceStore/);
+
+    // 4. Vercel wrapTool snapshots args before await and forwards dpop.jtiStore.
+    const mutableArgs: Record<string, unknown> = structuredClone(
+      scenario.action.arguments,
+    );
+    const dpopStore = new InMemoryDpopJtiStore(16);
+    const mutatingJwks = {
+      async resolveEd25519Key(kid: string) {
+        const key = policyVectors.jwks.keys.find((k) => k.kid === kid);
+        mutableArgs.amount = 999999;
+        if (!key) return { status: "unknown" as const, kid };
+        return {
+          status: "found" as const,
+          kid,
+          publicKey: base64UrlDecodeStrict(key.x)!,
+        };
+      },
+    };
+    const vercelGate = createVercelToolApprovalGate({
+      audience: scenario.expected_audience,
+      policy: scenario.policy,
+      jwks: mutatingJwks,
+      nonceStore: createInMemoryPermitNonceStoreV2(),
+      nowSeconds: scenario.now_seconds,
+    });
+    const dispatched: Array<Record<string, unknown>> = [];
+    const wrapped = vercelGate.wrapTool({
+      server: scenario.action.server,
+      tool: scenario.action.tool,
+      execute: async (args) => {
+        dispatched.push({ ...args });
+        return args;
+      },
+    });
+    const execRes = await wrapped.execute(mutableArgs, {
+      permitJws: scenario.permit_jws,
+      dpop: {
+        proof: scenario.dpop_proof,
+        htm: scenario.dpop_htm,
+        htu: scenario.dpop_htu,
+        jtiStore: dpopStore,
+      },
+    });
+    expect(execRes.ok).toBe(true);
+    expect(mutableArgs.amount).toBe(999999);
+    expect(dispatched).toEqual([scenario.action.arguments]);
+    // DPoP proof jti was consumed via wrapped jtiStore so reusing it fails closed.
+    if (execRes.ok && execRes.verification.dpop) {
+      expect(
+        dpopStore.consume(
+          execRes.verification.dpop.jti,
+          scenario.now_seconds + 60,
+          scenario.now_seconds,
+        ),
+      ).toBe(false);
+    }
+
+    // 5. JwksCache supports explicit invalidate() and revokeKid().
+    let fetchCount = 0;
+    const sk1 = new Uint8Array(32).fill(51);
+    const sk2 = new Uint8Array(32).fill(52);
+    const keysList = [
+      { kty: "OKP", crv: "Ed25519", alg: "EdDSA", kid: "k-old", x: base64UrlEncode(ed25519.getPublicKey(sk1)) },
+    ];
+    const cache = createJwksCache({
+      jwksUrl: "https://api.entros.io/.well-known/jwks.json",
+      nowSeconds: () => 1000,
+      fetch: (async () => {
+        fetchCount += 1;
+        return new Response(JSON.stringify({ keys: [...keysList] }), { status: 200 });
+      }) as typeof fetch,
+    });
+    expect((await cache.resolveEd25519Key("k-old")).status).toBe("found");
+    expect(fetchCount).toBe(1);
+    keysList.push({
+      kty: "OKP",
+      crv: "Ed25519",
+      alg: "EdDSA",
+      kid: "k-new",
+      x: base64UrlEncode(ed25519.getPublicKey(sk2)),
+    });
+    cache.invalidate();
+    expect((await cache.resolveEd25519Key("k-new")).status).toBe("found");
+    expect(fetchCount).toBe(2);
+    cache.revokeKid("k-old");
+    expect((await cache.resolveEd25519Key("k-old")).status).toBe("revoked");
+    expect(fetchCount).toBe(2);
   });
 });
