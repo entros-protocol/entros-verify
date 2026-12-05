@@ -40,7 +40,7 @@ dependencies = [
   "jcs>=0.3.0,<1.0",
   "httpx>=0.28,<1.0",
   "websockets>=14.0,<16.0",
-  "cbor2>=5.6,<6.0",
+  "cbor2>=5.6,<7.0",
 ]
 
 [project.optional-dependencies]
